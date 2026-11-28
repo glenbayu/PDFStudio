@@ -35,6 +35,7 @@ from ui.dialogs import (AboutDialog, DigitalSignDialog, FormFieldDialog,
 from ui.palette import CommandPalette
 from ui.all_tools import AllToolsPanel
 from ui.organize import OrganizePagesView
+from ui.transfer_panel import TemplateFillDialog, TransferPanel
 from ui.theme import icon
 from ui.thumbnails import ThumbnailPanel
 from ui.tools_dialogs import (AddFormFieldDialog, AnnotPropsDialog,
@@ -50,6 +51,7 @@ from core.exporter import export_docx as _export_docx, export_text as _export_te
 from core.pdfdoc import PdfDoc, create_pdf_from_images, strip_password
 from core import recovery
 from core import signatures as sigstore
+from core import transfer as xfer
 
 APP_NAME = "PDF Studio"
 VERSION = "1.2"
@@ -76,6 +78,7 @@ TOOL_HINTS = {
     "cert": "Tarik kotak untuk menempatkan tanda tangan digital",
     "redact": "Tarik kotak untuk menghapus isi secara permanen (redaksi)",
     "hand": "Tarik untuk menggeser halaman",
+    "paste_text": "Klik di kotak kosong pada halaman untuk menempel item dari Salinan Scan (auto-lanjut)",
 }
 
 KIND_LABELS = {
@@ -176,6 +179,7 @@ class MainWindow(QMainWindow):
         self._search_idx = -1
         self._read_mode = False
         self._organize_mode = False
+        self._transfer_data = None
         self._restoring_view = False
         self._settings = QSettings("PDFStudio", "PDFStudio")
         self.colors = {
@@ -590,6 +594,9 @@ class MainWindow(QMainWindow):
         self.act_sanitize = self._act("Bersihkan Dokumen…", self.sanitize, None, "trash")
         self.act_ocr = self._act("OCR Halaman Scan…", self.ocr_document, None, "search",
                                  tip="Tambah layer teks ke PDF hasil scan (OCR Windows/Tesseract)")
+        self.act_scan_transfer = self._act(
+            "Scan & Tempel Data…", self.scan_and_open_transfer, None, "text",
+            tip="Scan ringkasan & tabel lalu tempel sesuai nama kolom ke template kosong")
         self.act_unhighlight = self._act(
             "Hapus Latar Stabilo (Flatten)…", self.remove_flattened_highlight, None,
             "highlight",
@@ -746,6 +753,7 @@ class MainWindow(QMainWindow):
         m_panels.addAction(self.dock_search.toggleViewAction())
         m_panels.addAction(self.dock_layers.toggleViewAction())
         m_panels.addAction(self.dock_fields.toggleViewAction())
+        m_panels.addAction(self.dock_transfer.toggleViewAction())
 
         m_doc = mb.addMenu("&Dokumen")
         m_doc.addAction(self.act_organize)
@@ -776,6 +784,7 @@ class MainWindow(QMainWindow):
         m_doc.addAction(self.act_sanitize)
         m_doc.addAction(self.act_unhighlight)
         m_doc.addAction(self.act_ocr)
+        m_doc.addAction(self.act_scan_transfer)
         m_doc.addSeparator()
         m_doc.addAction(self.act_protect)
         m_doc.addAction(self.act_unlock)
@@ -901,6 +910,7 @@ class MainWindow(QMainWindow):
             ("Komentar", "callout", self.dock_comments),
             ("Outline / Bookmark", "note", self.dock_outline),
             ("Halaman (Thumbnail)", "fit_page", self.dock_thumbs),
+            ("Salinan Scan & Tempel", "text", self.dock_transfer),
             ("Field Formulir", "form", self.dock_fields),
             ("Layer (OCG)", "rect", self.dock_layers),
             ("Properti & Gaya Alat", "edit_text", self.dock_props),
@@ -1003,6 +1013,7 @@ class MainWindow(QMainWindow):
                 ("Gabung PDF", self.act_merge, "merge", "#60a5fa"),
                 ("Kelola Halaman (Grid)", self.act_organize, "fit_page", "#4ade80"),
                 ("Tambah Komentar & Sorot", self.tool_actions["highlight"], "highlight", "#fbbf24"),
+                ("Scan & Tempel Data", self.act_scan_transfer, "text", "#38bdf8"),
                 ("Scan & OCR", self.act_ocr, "search", "#34d399"),
                 ("Lindungi Password", self.act_protect, "lock", "#60a5fa"),
                 ("Redaksi Permanen", self.tool_actions["redact"], "redact", "#f87171"),
@@ -1315,6 +1326,19 @@ class MainWindow(QMainWindow):
         frow.addWidget(btn_fref)
         fl.addLayout(frow)
         self.inspector_stack.addWidget(self.dock_fields)
+
+        # ---- smart scan & transfer
+        self.dock_transfer = _InspectorPage("Salinan Scan", self.dock_inspector, self.inspector_stack, self.inspector_title, self)
+        tl = QVBoxLayout(self.dock_transfer)
+        tl.setContentsMargins(0, 0, 0, 0)
+        self.transfer_panel = TransferPanel()
+        self.transfer_panel.scanRequested.connect(self.scan_for_transfer)
+        self.transfer_panel.fillTemplateRequested.connect(self.fill_template_from_transfer)
+        self.transfer_panel.pasteModeToggled.connect(self._on_transfer_paste_mode)
+        self.transfer_panel.pasteTextChanged.connect(self._on_transfer_paste_text)
+        tl.addWidget(self.transfer_panel)
+        self.inspector_stack.addWidget(self.dock_transfer)
+
         self.inspector_stack.setCurrentWidget(self.dock_props)
 
     def _build_status(self):
@@ -1405,7 +1429,7 @@ class MainWindow(QMainWindow):
         tool = tool or self.view.tool
         if tool in ("highlight", "note", "underline", "strikeout"):
             return "markup"
-        if tool in ("text", "edit_text"):
+        if tool in ("text", "edit_text", "paste_text"):
             return "text"
         return "stroke"
 
@@ -1440,11 +1464,14 @@ class MainWindow(QMainWindow):
             return
         cat = self._cat(key)
         markup = key in ("highlight", "underline", "strikeout", "note")
-        texty = key in ("text", "edit_text")
+        texty = key in ("text", "edit_text", "paste_text")
         vector = key in ("rect", "ellipse", "line", "arrow", "ink")
         bar = key not in ("select", "hand")
         self.context_bar.setVisible(bar and not self._read_mode)
-        self.ctx_title.setText(self.tool_actions[key].text() if key in self.tool_actions else key)
+        label = "Tempel Salinan" if key == "paste_text" else (
+            self.tool_actions[key].text() if key in self.tool_actions else key
+        )
+        self.ctx_title.setText(label)
         self.ctx_hint.setText(TOOL_HINTS.get(key, ""))
         self.ctx_color.setVisible(cat != "none")
         self.ctx_color_lbl.setVisible(cat != "none")
@@ -1466,6 +1493,10 @@ class MainWindow(QMainWindow):
     def _set_tool(self, key):
         if self._read_mode and key != "hand":
             self.toggle_read_mode(False)
+        if key != "paste_text" and hasattr(self, "transfer_panel") and self.transfer_panel.btn_paste_mode.isChecked():
+            self.transfer_panel.btn_paste_mode.blockSignals(True)
+            self.transfer_panel.btn_paste_mode.setChecked(False)
+            self.transfer_panel.btn_paste_mode.blockSignals(False)
         self.view.set_tool(key)
         if key in self.tool_actions:
             self.tool_actions[key].setChecked(True)
@@ -1498,7 +1529,7 @@ class MainWindow(QMainWindow):
                   self.act_manage_images, self.act_add_form,
                   self.act_select_all, self.act_find_replace, self.act_watermark,
                   self.act_pagenum, self.act_header, self.act_sanitize,
-                  self.act_ocr, self.act_unhighlight,
+                  self.act_ocr, self.act_scan_transfer, self.act_unhighlight,
                   self.act_compare, self.act_attach, self.act_insert_pages,
                   self.act_duplicate_page, self.act_zoom_sel, self.act_organize):
             a.setEnabled(has_doc)
@@ -2965,6 +2996,132 @@ class MainWindow(QMainWindow):
         self.hint_label.setText(
             f"Tarik kotak di halaman untuk menempatkan field “{self._pending_form_field['name']}”.")
 
+    def scan_and_open_transfer(self):
+        if not self.doc.is_open:
+            return
+        self.dock_transfer.raise_()
+        self._sync_rail_buttons()
+        self.scan_for_transfer()
+
+    def _run_ocr_if_needed(self, pno: int) -> tuple[dict | None, float]:
+        raw = self.doc.words(pno)
+        if len([w for w in raw if len(w) >= 5 and str(w[4]).strip()]) >= 3:
+            return None, 0.0
+        from core import ocr as _winocr
+        if not _winocr.available():
+            return None, 0.0
+        pix = self.doc.doc[pno].get_pixmap(dpi=250, alpha=False)
+        img_w = float(pix.width)
+        fd, png = tempfile.mkstemp(prefix="pdfstudio_xfer_", suffix=".png")
+        os.close(fd)
+        pix.save(png)
+
+        def _work(worker):
+            worker.report(0, 0, f"Menjalankan OCR halaman {pno + 1}…")
+            try:
+                return _winocr.recognize(png)
+            finally:
+                try:
+                    os.unlink(png)
+                except Exception:
+                    pass
+
+        ok, data = run_in_background(
+            self, "OCR Halaman Scan",
+            f"Membaca teks gambar halaman {pno + 1}…",
+            _work, cancelable=False,
+        )
+        if not ok:
+            raise RuntimeError(str(data))
+        return data, img_w
+
+    def scan_for_transfer(self):
+        if not self.doc.is_open:
+            return
+        pno = self.pno
+        try:
+            ocr_data, img_w = self._run_ocr_if_needed(pno)
+            res = xfer.parse_document_data(self.doc, pno, precomputed_ocr=ocr_data, img_w=img_w)
+        except Exception as exc:
+            QMessageBox.critical(self, "Scan gagal", self._friendly(exc))
+            return
+        self._transfer_data = res
+        self.transfer_panel.set_data(res)
+        self.dock_transfer.raise_()
+        self._sync_rail_buttons()
+        self.hint_label.setText(
+            f"Scan selesai: {len(res.key_values)} header, "
+            f"{len(res.table_headers)} kolom, {len(res.table_rows)} baris."
+        )
+
+    def fill_template_from_transfer(self):
+        if not self.doc.is_open or self._transfer_data is None:
+            return
+        src = self._transfer_data
+        pno = self.pno
+        try:
+            ocr_data, img_w = self._run_ocr_if_needed(pno)
+            placements = xfer.plan_template_fill(
+                src, self.doc, pno, precomputed_ocr=ocr_data, img_w=img_w
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Analisis gagal", self._friendly(exc))
+            return
+        if not placements:
+            QMessageBox.information(
+                self, "Header kolom tidak terdeteksi",
+                "Tidak ditemukan label atau header kolom yang cocok di halaman ini.\n"
+                "Kamu tetap bisa memakai 'Mode Tempel Klik (Auto-Lanjut)' untuk menempel manual.",
+            )
+            return
+        dlg = TemplateFillDialog(self, placements)
+        if dlg.exec() != TemplateFillDialog.Accepted:
+            return
+        chosen, font_name = dlg.result_placements()
+        color = self._color_tuple() if self._cat("text") == "text" else (0.0, 0.0, 0.0)
+        count_box = {"n": 0}
+
+        def _apply():
+            count_box["n"] = xfer.apply_placements(self.doc, chosen, font=font_name, color=color)
+
+        self._mutate("Tempel data hasil scan", _apply)
+        self._refresh_fields()
+        self.hint_label.setText(
+            f"{count_box['n']} nilai berhasil ditempel ke template. Ctrl+Z untuk batal."
+        )
+
+    def _on_transfer_paste_mode(self, on: bool):
+        if on:
+            self._set_tool("paste_text")
+        elif self.view.tool == "paste_text":
+            self._set_tool("select")
+
+    def _on_transfer_paste_text(self, text: str):
+        if self.view.tool == "paste_text" and text:
+            self.hint_label.setText(f"Klik di halaman untuk menempel: “{text[:50]}”")
+
+    def _paste_transfer_at(self, point):
+        text = self.transfer_panel.current_paste_text()
+        if not text:
+            self.hint_label.setText("Tidak ada item terpilih untuk ditempel.")
+            self._set_tool("select")
+            return
+        px, py = float(point[0]), float(point[1])
+        fsize = float(self.size_spin.value()) if hasattr(self, "size_spin") else 10.0
+        font = self.font_box.currentText() if hasattr(self, "font_box") else "Helvetica"
+        color = self._color_tuple() if self._cat("text") == "text" else (0.0, 0.0, 0.0)
+        w = max(80.0, fitz.get_text_length(text, fontname="helv", fontsize=fsize) + 16.0)
+        rect = (px, max(4.0, py - fsize), px + w, py + fsize * 0.6 + 6.0)
+        self._mutate("Tempel salinan", lambda: self.doc.add_text(
+            self.pno, rect, text, fsize, font=font, color=color
+        ))
+        nxt = self.transfer_panel.advance_paste_item()
+        if nxt:
+            self.hint_label.setText(f"Tertempel · Berikutnya: “{nxt[:50]}”")
+        else:
+            self.hint_label.setText("Semua item salinan selesai ditempel.")
+            self._set_tool("select")
+
     def print_doc(self):
         if not self.doc.is_open:
             return
@@ -3153,6 +3310,8 @@ class MainWindow(QMainWindow):
                 self._form_at(data["point"])
             elif kind == "clear_annots":
                 self._clear_annots()
+            elif kind == "paste_text":
+                self._paste_transfer_at(data["point"])
         except Exception:
             QMessageBox.critical(self, "Kesalahan", traceback.format_exc(limit=3))
 

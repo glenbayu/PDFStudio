@@ -282,6 +282,18 @@ def main():
     mdlg.close()
     print("[ok] Fase 3: Layers (OCG), Form Fields panel, Document Properties tabs")
 
+    # ---- Smart Scan & Click-to-Paste Transfer
+    win.go_page(0)
+    win.scan_for_transfer()
+    assert win._transfer_data is not None and win.transfer_panel.paste_list.count() > 0
+    first_txt = win.transfer_panel.current_paste_text()
+    win._on_transfer_paste_mode(True)
+    assert win.view.tool == "paste_text"
+    win._paste_transfer_at((120, 420))
+    assert first_txt in win.doc.text(win.pno) or first_txt.split()[0] in win.doc.text(win.pno)
+    win._on_transfer_paste_mode(False)
+    print("[ok] Smart Scan & Click-to-Paste Transfer")
+
     # screenshot (page 1, fit width)
     win.go_page(0)
     win.fit_page()

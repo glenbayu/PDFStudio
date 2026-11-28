@@ -1166,6 +1166,9 @@ class PageView(QWidget):
         if self.tool == "note":
             self.action.emit("note", {"rect": (*self._widget_to_pdf(pos),) * 2})
             return
+        if self.tool == "paste_text":
+            self.action.emit("paste_text", {"point": self._widget_to_pdf(pos)})
+            return
         if self.tool == "form":
             pt = self._widget_to_pdf(pos)
             for r in self._widget_rects:
