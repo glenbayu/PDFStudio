@@ -84,7 +84,7 @@ class TransferPanel(QWidget):
         self.btn_paste_mode.toggled.connect(self._on_paste_mode_toggled)
         lay.addWidget(self.btn_paste_mode)
 
-        self.btn_fill = QPushButton("Analisis & Tempel ke Template…")
+        self.btn_fill = QPushButton("Analisis && Tempel ke Template…")
         self.btn_fill.setEnabled(False)
         self.btn_fill.clicked.connect(self.fillTemplateRequested.emit)
         lay.addWidget(self.btn_fill)
@@ -113,10 +113,16 @@ class TransferPanel(QWidget):
                 return
 
             via = "OCR" if data.used_ocr else "teks PDF"
-            self.summary_label.setText(
-                f"Sumber: {data.source_name} (hal {data.page + 1}, {via}) · "
-                f"{len(data.key_values)} header · {len(data.table_headers)} kolom · {len(data.table_rows)} baris."
-            )
+            if data.key_values or data.table_headers or data.table_rows:
+                self.summary_label.setText(
+                    f"Sumber: {data.source_name} (hal {data.page + 1}, {via}) · "
+                    f"{len(data.key_values)} header · {len(data.table_headers)} kolom · {len(data.table_rows)} baris."
+                )
+            else:
+                self.summary_label.setText(
+                    f"Sumber: {data.source_name} (hal {data.page + 1}, {via}) · "
+                    f"{len(data.raw_lines)} baris teks terbaca (lihat tab Salinan)."
+                )
 
             # Populate Key-Value table
             self.kv_table.setRowCount(len(data.key_values))
@@ -140,6 +146,13 @@ class TransferPanel(QWidget):
             self.btn_copy_all.setEnabled(has_items)
             self.btn_paste_mode.setEnabled(has_items)
             self.btn_fill.setEnabled(bool(data.key_values or data.table_rows))
+
+            if data.key_values:
+                self.tabs.setCurrentIndex(0)
+            elif data.table_rows:
+                self.tabs.setCurrentIndex(1)
+            elif has_items:
+                self.tabs.setCurrentIndex(2)
         finally:
             self._guard = False
 

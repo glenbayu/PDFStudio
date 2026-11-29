@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 import os
 import re
 import tempfile
@@ -114,12 +115,99 @@ _HEADER_ALIASES = {
 }
 
 
+_CANONICAL_TITLES = {
+    "nama lengkap": "Nama Lengkap",
+    "nik": "NIK",
+    "jenis kelamin": "Jenis Kelamin",
+    "tempat lahir": "Tempat Lahir",
+    "tanggal lahir": "Tanggal Lahir",
+    "agama": "Agama",
+    "pendidikan": "Pendidikan",
+    "jenis pekerjaan": "Jenis Pekerjaan",
+    "golongan darah": "Golongan Darah",
+    "status perkawinan": "Status Perkawinan",
+    "tanggal perkawinan": "Tanggal Perkawinan",
+    "status hubungan dalam keluarga": "Status Hubungan Dalam Keluarga",
+    "kewarganegaraan": "Kewarganegaraan",
+    "no paspor": "No. Paspor",
+    "no kitap": "No. KITAP",
+    "ayah": "Ayah",
+    "ibu": "Ibu",
+    "nama kepala keluarga": "Nama Kepala Keluarga",
+    "alamat": "Alamat",
+    "rt rw": "RT/RW",
+    "kode pos": "Kode Pos",
+    "desa kelurahan": "Desa/Kelurahan",
+    "kecamatan": "Kecamatan",
+    "kabupaten kota": "Kabupaten/Kota",
+    "provinsi": "Provinsi",
+    "dikeluarkan tanggal": "Dikeluarkan Tanggal",
+}
+
+_KV_KNOWN_KEYS = [
+    "nama kepala keluarga",
+    "alamat",
+    "rt rw",
+    "kode pos",
+    "desa kelurahan",
+    "kecamatan",
+    "kabupaten kota",
+    "provinsi",
+    "dikeluarkan tanggal",
+    "telepon",
+    "email",
+]
+
+_TABLE_KNOWN_KEYS = [
+    "nama lengkap",
+    "nik",
+    "jenis kelamin",
+    "tempat lahir",
+    "tanggal lahir",
+    "agama",
+    "pendidikan",
+    "jenis pekerjaan",
+    "golongan darah",
+    "status perkawinan",
+    "tanggal perkawinan",
+    "status hubungan dalam keluarga",
+    "kewarganegaraan",
+    "no paspor",
+    "no kitap",
+    "ayah",
+    "ibu",
+]
+
+
 def normalize_header(text: str) -> str:
     s = (text or "").lower()
     s = re.sub(r"\(\s*\d+\s*\)", " ", s)
     s = re.sub(r"[^a-z0-9\s]", " ", s)
     s = " ".join(s.split())
     return _HEADER_ALIASES.get(s, s)
+
+
+def _canonical_label(text: str, candidates: list[str] | None = None) -> str:
+    raw = " ".join((text or "").split()).strip()
+    if not raw:
+        return ""
+    norm = normalize_header(raw)
+    if norm in _CANONICAL_TITLES:
+        # Preserve exact original capitalization/punctuation if already clean (e.g. "Kelamin")
+        return _CANONICAL_TITLES[norm] if len(norm) >= 4 else raw
+    pool = candidates or list(_CANONICAL_TITLES.keys())
+    if len(norm) >= 4:
+        best_k = None
+        best_sc = 0.0
+        for cand in pool:
+            sc = header_similarity(norm, cand)
+            if sc > best_sc:
+                best_sc = sc
+                best_k = cand
+        thresh = 0.70 if candidates is not None and len(norm) >= 5 else 0.78
+        if best_k and best_sc >= thresh and best_k in _CANONICAL_TITLES:
+            return _CANONICAL_TITLES[best_k]
+    return raw
 
 
 def header_similarity(a: str, b: str) -> float:
@@ -135,7 +223,20 @@ def header_similarity(a: str, b: str) -> float:
     union = len(ta | tb)
     if inter == len(ta) or inter == len(tb):
         return 0.85 * (inter / union) + 0.15
-    return inter / union
+    jaccard = inter / union
+    if jaccard < 0.72 and min(len(na), len(nb)) >= 4:
+        wa, wb = na.split(), nb.split()
+        if len(wa) == len(wb) and len(wa) >= 2:
+            # Guard multi-word pairs that share a common noun ("Tanggal Perkawinan" vs "Status Perkawinan")
+            word_sims = [SequenceMatcher(None, x, y).ratio() for x, y in zip(wa, wb)]
+            if min(word_sims) < 0.50:
+                return jaccard
+        na_flat = na.replace(" ", "")
+        nb_flat = nb.replace(" ", "")
+        seq = SequenceMatcher(None, na_flat, nb_flat).ratio()
+        if seq >= 0.72:
+            return max(jaccard, seq * 0.94)
+    return jaccard
 
 
 def match_header_key(target: str, candidates: list[str], min_score: float = 0.65) -> str | None:
@@ -149,7 +250,7 @@ def match_header_key(target: str, candidates: list[str], min_score: float = 0.65
     return best_key if best_score >= min_score else None
 
 
-def extract_page_words(pdf_doc, pno: int, *, dpi: int = 250,
+def extract_page_words(pdf_doc, pno: int, *, dpi: int = 300,
                        precomputed_ocr: dict | None = None,
                        img_w: float = 0.0) -> tuple[list[tuple[float, float, float, float, str]], bool]:
     """Return [(x0, y0, x1, y1, text), ...] in PDF points + whether OCR ran."""
@@ -304,7 +405,10 @@ def _detect_grid_lines(page) -> tuple[list[tuple[float, float, float]], list[flo
 
 
 def _v_xs_for_band(v_segs: list[tuple[float, float, float]], y_top: float, y_bot: float) -> list[float]:
-    xs = [x for x, y0, y1 in v_segs if y1 >= y_top - 4.0 and y0 <= y_bot + 4.0]
+    xs = [
+        x for x, y0, y1 in v_segs
+        if min(y1, y_bot) - max(y0, y_top) >= 12.0
+    ]
     out: list[float] = []
     for x in sorted(xs):
         if not out or x - out[-1] > 2.5:
@@ -312,39 +416,249 @@ def _v_xs_for_band(v_segs: list[tuple[float, float, float]], y_top: float, y_bot
     return out
 
 
+def _parse_marker_tokens(words: list[tuple]) -> list[tuple[int, float, float, float]]:
+    """Extract column-index markers like `(1)` (strict) or OCR-stripped `1 2 3` rows."""
+    strict_re = re.compile(r"^\(\s*(\d{1,2})\s*\)$")
+    strict: list[tuple[int, float, float, float]] = []
+    for w in words:
+        m = strict_re.match(w[4].strip())
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= 25:
+                strict.append((n, w[0], w[2], (w[0] + w[2]) * 0.5))
+    if len(strict) >= 3:
+        return strict
+
+    # Relaxed OCR marker row: only small numbers / partial parens, NO multi-letter words
+    if any(len(re.findall(r"[A-Za-z]", w[4])) >= 2 for w in words):
+        return []
+    loose_re = re.compile(r"^[\(\[\{]?\s*(\d{1,2})\s*[\)\]\}\.,]?$")
+    loose: list[tuple[int, float, float, float]] = []
+    for w in words:
+        m = loose_re.match(w[4].strip())
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= 20:
+                loose.append((n, w[0], w[2], (w[0] + w[2]) * 0.5))
+    if len(loose) >= 3 and len({m[0] for m in loose}) >= 3:
+        return loose
+    return []
+
+
+def _collect_header_lines(lines: list[dict], idx: int) -> list[dict]:
+    ref = lines[idx]
+    hdr_lines = []
+    for prev_i in range(max(0, idx - 3), idx):
+        if ref["y0"] - lines[prev_i]["y1"] <= max(28.0, ref["h"] * 3.4):
+            txt_low = lines[prev_i]["text"].lower()
+            if ":" in txt_low or "kartu keluarga" in txt_low:
+                continue
+            # Also avoid pulling in KV lines where OCR omitted `:`
+            if any(k in normalize_header(txt_low) for k in ("nama kepala keluarga", "kecamatan", "kabupaten kota", "provinsi", "desa kelurahan", "alamat")):
+                continue
+            hdr_lines.append(lines[prev_i])
+    return hdr_lines
+
+
+def _build_raster_columns(hdr_lines: list[dict], markers: list[tuple[int, float, float, float]], page_w: float) -> list[dict]:
+    """Infer non-overlapping table columns for raster/scanned pages using both header segments and markers."""
+    clusters: list[dict] = []
+
+    # Process from bottom-most header row upward so leaf columns stay separate under spanning group titles
+    for hl in reversed(hdr_lines):
+        segs = _split_line_segments(hl["words"], gap_factor=1.35)
+        for seg in segs:
+            txt = seg["text"].strip()
+            if not txt or re.fullmatch(r"[\.\-_,;:]+", txt):
+                continue
+            overlapping = [
+                c for c in clusters
+                if not (seg["x1"] + 4.0 < c["x0"] or seg["x0"] - 4.0 > c["x1"])
+            ]
+            if not overlapping:
+                clusters.append({
+                    "x0": seg["x0"],
+                    "x1": seg["x1"],
+                    "xmid": seg["xmid"],
+                    "parts": [(hl["y0"], txt)],
+                    "num": None,
+                })
+            elif len(overlapping) == 1:
+                c = overlapping[0]
+                c["x0"] = min(c["x0"], seg["x0"])
+                c["x1"] = max(c["x1"], seg["x1"])
+                c["xmid"] = (c["x0"] + c["x1"]) * 0.5
+                c["parts"].append((hl["y0"], txt))
+            # If >=2 overlapping leaf clusters exist, this upper segment is a spanning parent header
+            # (e.g. "Nama Orang Tua" above "Ayah" & "Ibu"); skip merging the children together.
+
+    # Incorporate markers: add columns for headers OCR missed, or split spanning parent clusters
+    clusters.sort(key=lambda c: c["xmid"])
+    if markers:
+        new_clusters: list[dict] = []
+        used_markers: set[int] = set()
+        for c in clusters:
+            inside = [
+                (mi, m) for mi, m in enumerate(markers)
+                if c["x0"] - 8.0 <= m[3] <= c["x1"] + 8.0
+            ]
+            if len(inside) >= 2:
+                # Split spanning cluster across the markers inside it
+                for idx_in, (mi, m) in enumerate(inside):
+                    used_markers.add(mi)
+                    sx0 = c["x0"] if idx_in == 0 else (inside[idx_in - 1][1][3] + m[3]) * 0.5
+                    sx1 = c["x1"] if idx_in == len(inside) - 1 else (m[3] + inside[idx_in + 1][1][3]) * 0.5
+                    raw_name = " ".join(p[1] for p in sorted(c["parts"], key=lambda p: p[0])).strip()
+                    new_clusters.append({
+                        "x0": sx0, "x1": sx1, "xmid": m[3],
+                        "parts": [(0.0, f"{raw_name} ({m[0]})" if raw_name else f"Kolom {m[0]}")],
+                        "num": m[0],
+                    })
+            else:
+                if len(inside) == 1:
+                    mi, m = inside[0]
+                    used_markers.add(mi)
+                    c["num"] = m[0]
+                new_clusters.append(c)
+
+        for mi, m in enumerate(markers):
+            if mi not in used_markers:
+                new_clusters.append({
+                    "x0": m[1], "x1": m[2], "xmid": m[3],
+                    "parts": [], "num": m[0],
+                })
+        clusters = new_clusters
+
+    clusters.sort(key=lambda c: c["xmid"])
+    # Drop spanning KK group titles ("Nama Orang Tua" / "Dokumen Imigrasi") when adjacent numbered sub-markers exist
+    _KK_PARENT_DEFAULTS = {12: "No. Paspor", 13: "No. KITAP", 14: "Ayah", 15: "Ibu"}
+    if markers:
+        filtered: list[dict] = []
+        for c in clusters:
+            raw_c = " ".join(p[1] for p in sorted(c["parts"], key=lambda p: p[0])).strip()
+            norm_flat = normalize_header(raw_c).replace(" ", "")
+            is_parent = (
+                c["num"] is None
+                and c["x0"] > page_w * 0.35
+                and (
+                    "orangtua" in norm_flat
+                    or "oraritu" in norm_flat
+                    or "imigra" in norm_flat
+                    or SequenceMatcher(None, norm_flat, "namaorangtua").ratio() >= 0.68
+                    or SequenceMatcher(None, norm_flat, "dokumenimigrasi").ratio() >= 0.68
+                )
+            )
+            if is_parent:
+                continue
+            filtered.append(c)
+        clusters = filtered
+
+    cols: list[dict] = []
+    for i, c in enumerate(clusters):
+        cx0 = max(0.0, c["x0"] - 25.0) if i == 0 else (clusters[i - 1]["x1"] + c["x0"]) * 0.5
+        if i > 0 and cx0 <= clusters[i - 1]["xmid"]:
+            cx0 = (clusters[i - 1]["xmid"] + c["xmid"]) * 0.5
+        cx1 = page_w if i == len(clusters) - 1 else (c["x1"] + clusters[i + 1]["x0"]) * 0.5
+        if i < len(clusters) - 1 and cx1 >= clusters[i + 1]["xmid"]:
+            cx1 = (c["xmid"] + clusters[i + 1]["xmid"]) * 0.5
+        raw_name = " ".join(p[1] for p in sorted(c["parts"], key=lambda p: p[0])).strip()
+        num = c["num"] if c["num"] is not None else (i + 1)
+        if raw_name:
+            clean_name = _canonical_label(raw_name, _TABLE_KNOWN_KEYS)
+        elif num in _KK_PARENT_DEFAULTS:
+            clean_name = _KK_PARENT_DEFAULTS[num]
+        else:
+            clean_name = f"Kolom {num}"
+        if clean_name.lower() in ("no", "no.") and i > 0:
+            clean_name = f"Kolom {num}"
+        cols.append({
+            "num": num, "x0": cx0, "x1": cx1,
+            "xmid": (cx0 + cx1) * 0.5, "name": clean_name or f"Kolom {num}",
+        })
+    return cols
+
+
+def _snap_raster_splits(cols: list[dict], data_lines: list[dict]) -> None:
+    """Shift raster column dividers slightly into whitespace gaps between data words."""
+    if len(cols) < 2 or not data_lines:
+        return
+    words = [w for ln in data_lines for w in ln["words"]]
+    if not words:
+        return
+    for i in range(len(cols) - 1):
+        nom = cols[i]["x1"]
+        lo = max(cols[i]["xmid"] - 10.0, nom - 26.0)
+        hi = min(cols[i + 1]["xmid"] + 10.0, nom + 26.0)
+        if hi <= lo + 2.0:
+            continue
+        best_x = nom
+        best_score = (10**6, 10**6.0)
+        step = max(1.0, (hi - lo) / 26.0)
+        x = lo
+        while x <= hi + 0.01:
+            crosses = sum(1 for w in words if w[0] < x < w[2])
+            score = (crosses, abs(x - nom))
+            if score < best_score:
+                best_score = score
+                best_x = x
+            x += step
+        cols[i]["x1"] = best_x
+        cols[i + 1]["x0"] = best_x
+    for c in cols:
+        c["xmid"] = (c["x0"] + c["x1"]) * 0.5
+
+
 def _find_table_sections(lines: list[dict], page_w: float, v_segs: list[tuple[float, float, float]]) -> list[dict]:
-    """Locate table sections via numbered column rows like `(1) (2) (3)`."""
-    marker_re = re.compile(r"^\(\s*(\d{1,2})\s*\)$")
+    """Locate table sections via numbered column rows OR multi-column table header rows."""
     raw_secs: list[dict] = []
 
     for idx, ln in enumerate(lines):
-        markers = []
-        for w in ln["words"]:
-            m = marker_re.match(w[4])
-            if m:
-                markers.append((int(m.group(1)), w[0], w[2], (w[0] + w[2]) * 0.5))
-        if len(markers) < 3:
+        markers = _parse_marker_tokens(ln["words"])
+        if not markers:
             continue
-
-        hdr_lines = []
-        for prev_i in range(max(0, idx - 3), idx):
-            if ln["y0"] - lines[prev_i]["y1"] <= max(28.0, ln["h"] * 3.2):
-                txt_low = lines[prev_i]["text"].lower()
-                if ":" in txt_low or "kartu keluarga" in txt_low:
-                    continue
-                hdr_lines.append(lines[prev_i])
-
+        hdr_lines = _collect_header_lines(lines, idx)
         raw_secs.append({
             "marker_idx": idx,
             "markers": markers,
             "hdr_lines": hdr_lines,
             "header_y0": hdr_lines[0]["y0"] if hdr_lines else ln["y0"],
             "marker_y1": ln["y1"],
+            "data_start": idx + 1,
         })
+
+    # Fallback: detect multi-column known-header rows even if OCR dropped all `(1) (2) (3)` markers
+    for idx, ln in enumerate(lines):
+        if any(s["header_y0"] - 8.0 <= ln["y0"] <= s["marker_y1"] + 8.0 for s in raw_secs):
+            continue
+        segs = _split_line_segments(ln["words"], gap_factor=1.35)
+        if len(segs) < 3:
+            continue
+        known_hits = sum(1 for s in segs if match_header_key(s["text"], _TABLE_KNOWN_KEYS, min_score=0.72))
+        if known_hits >= 3:
+            # Include optional immediate sub-header line (`Kelamin`, `Dalam Keluarga`, etc.)
+            hdr_lines = [ln]
+            last_idx = idx
+            if idx + 1 < len(lines):
+                nxt = lines[idx + 1]
+                if nxt["y0"] - ln["y1"] <= max(16.0, ln["h"] * 1.8):
+                    nxt_low = normalize_header(nxt["text"])
+                    if any(tok in nxt_low for tok in ("kelamin", "lahir", "keluarga", "paspor", "kitap", "ayah", "ibu")) and not any(re.search(r"\d{4,}", w[4]) for w in nxt["words"]):
+                        hdr_lines.append(nxt)
+                        last_idx = idx + 1
+            raw_secs.append({
+                "marker_idx": last_idx,
+                "markers": [],
+                "hdr_lines": hdr_lines,
+                "header_y0": hdr_lines[0]["y0"],
+                "marker_y1": hdr_lines[-1]["y1"],
+                "data_start": last_idx + 1,
+            })
+
+    raw_secs.sort(key=lambda s: s["header_y0"])
 
     sections: list[dict] = []
     for si, sec in enumerate(raw_secs):
-        start_i = sec["marker_idx"] + 1
+        start_i = sec.get("data_start", sec["marker_idx"] + 1)
         end_i = len(lines)
         y_end = lines[-1]["y1"] if lines else sec["marker_y1"] + 200.0
         if si + 1 < len(raw_secs):
@@ -357,32 +671,47 @@ def _find_table_sections(lines: list[dict], page_w: float, v_segs: list[tuple[fl
 
         v_xs = _v_xs_for_band(v_segs, sec["header_y0"], y_end)
         markers = sec["markers"]
-        cols: list[dict] = []
-        for mi, (num, mx0, mx1, mxmid) in enumerate(markers):
-            if len(v_xs) >= 4:
+        if len(v_xs) >= 4 and len(markers) >= 3:
+            cols: list[dict] = []
+            for mi, (num, mx0, mx1, mxmid) in enumerate(markers):
                 lefts = [x for x in v_xs if x <= mxmid]
                 rights = [x for x in v_xs if x >= mxmid]
                 cx0 = lefts[-1] if lefts else (0.0 if mi == 0 else (markers[mi - 1][3] + mxmid) * 0.5)
                 cx1 = rights[0] if rights else (page_w if mi == len(markers) - 1 else (mxmid + markers[mi + 1][3]) * 0.5)
-            else:
-                cx0 = max(0.0, mx0 - 25.0) if mi == 0 else (markers[mi - 1][3] + mxmid) * 0.5
-                cx1 = page_w if mi == len(markers) - 1 else (mxmid + markers[mi + 1][3]) * 0.5
-            cols.append({"num": num, "x0": cx0, "x1": cx1, "xmid": (cx0 + cx1) * 0.5, "name": ""})
+                cols.append({"num": num, "x0": cx0, "x1": cx1, "xmid": (cx0 + cx1) * 0.5, "name": ""})
+            for hl in sec["hdr_lines"]:
+                for w in hl["words"]:
+                    wxmid = (w[0] + w[2]) * 0.5
+                    target_col = min(cols, key=lambda c: abs(wxmid - c["xmid"]) if (c["x0"] - 4 <= wxmid <= c["x1"] + 4) else 1e9)
+                    if target_col["x0"] - 8 <= wxmid <= target_col["x1"] + 8:
+                        t = w[4].strip()
+                        if t.lower() in ("no", "no.") and target_col["num"] != 1:
+                            continue
+                        target_col["name"] = (target_col["name"] + " " + t).strip()
+            for c in cols:
+                c["name"] = _canonical_label(c["name"], _TABLE_KNOWN_KEYS) if c["name"] else f"Kolom {c['num']}"
+        elif len(v_xs) >= 4 and not markers:
+            # Blank/markerless table WITH vector grid lines
+            cols = []
+            for i in range(len(v_xs) - 1):
+                cx0, cx1 = v_xs[i], v_xs[i + 1]
+                name = ""
+                for hl in sec["hdr_lines"]:
+                    ws = [w[4].strip() for w in hl["words"] if cx0 - 2 <= (w[0] + w[2]) * 0.5 <= cx1 + 2]
+                    if ws:
+                        name = (name + " " + " ".join(ws)).strip()
+                if name or (cx1 - cx0 >= 28.0):
+                    cols.append({
+                        "num": len(cols) + 1, "x0": cx0, "x1": cx1,
+                        "xmid": (cx0 + cx1) * 0.5,
+                        "name": _canonical_label(name, _TABLE_KNOWN_KEYS) if name else f"Kolom {len(cols) + 1}",
+                    })
+        else:
+            cols = _build_raster_columns(sec["hdr_lines"], markers, page_w)
+            _snap_raster_splits(cols, lines[start_i:end_i])
 
-        for hl in sec["hdr_lines"]:
-            for w in hl["words"]:
-                wxmid = (w[0] + w[2]) * 0.5
-                target_col = min(cols, key=lambda c: abs(wxmid - c["xmid"]) if (c["x0"] - 4 <= wxmid <= c["x1"] + 4) else 1e9)
-                if target_col["x0"] - 8 <= wxmid <= target_col["x1"] + 8:
-                    t = w[4].strip()
-                    if t.lower() in ("no", "no.") and target_col["num"] != 1:
-                        continue
-                    target_col["name"] = (target_col["name"] + " " + t).strip()
-
-        for c in cols:
-            if not c["name"]:
-                c["name"] = f"Kolom {c['num']}"
-
+        if not cols:
+            continue
         sections.append({
             "marker_idx": sec["marker_idx"],
             "header_y0": sec["header_y0"],
@@ -396,38 +725,94 @@ def _find_table_sections(lines: list[dict], page_w: float, v_segs: list[tuple[fl
 def _extract_kv_pairs(lines: list[dict], first_table_y: float | None) -> list[tuple[str, str]]:
     kv: list[tuple[str, str]] = []
     seen: set[str] = set()
+
+    def _add_kv(raw_k: str, raw_v: str, *, allow_canon: bool = True) -> None:
+        k = " ".join(raw_k.split()).strip(" .:-•·")
+        v = " ".join(raw_v.split()).strip(" :•·")
+        if not k or not v or len(k) > 40:
+            return
+        if allow_canon and k.lower() not in ("no", "no."):
+            k = _canonical_label(k, _KV_KNOWN_KEYS)
+        nk = normalize_header(k)
+        if nk and nk not in seen:
+            kv.append((k, v))
+            seen.add(nk)
+
     for ln in lines:
         if first_table_y is not None and ln["y0"] >= first_table_y - 4.0:
             # Also check footer dates below tables (`Dikeluarkan Tanggal: ...`)
             if "tanggal" not in ln["text"].lower():
                 continue
         txt = ln["text"].strip()
-        # Handle `No. 3216021212102520`
-        m_no = re.search(r"\bNo\.?\s*([0-9]{6,})", txt, re.IGNORECASE)
-        if m_no and "no" not in seen:
-            kv.append(("No.", m_no.group(1)))
-            seen.add("no")
+        if "kartu keluarga" in txt.lower():
             continue
+        # Handle `No. 3216021212102520`
+        m_no = re.search(r"\bNo\.?\s*[:\-]?\s*([0-9][0-9\s\-]{5,})", txt, re.IGNORECASE)
+        if m_no and "no" not in seen:
+            num = re.sub(r"\s+", "", m_no.group(1))
+            if len(num) >= 6:
+                kv.append(("No.", num))
+                seen.add("no")
+                continue
 
-        segs = _split_line_segments(ln["words"], gap_factor=2.4)
+        segs = _split_line_segments(ln["words"], gap_factor=1.65)
         # Merge `"Label"` + `": Value"` pairs
         merged: list[str] = []
         for s in segs:
             t = s["text"].strip()
-            if merged and (t.startswith(":") or merged[-1].endswith(":")):
-                merged[-1] = (merged[-1] + " " + t).strip()
+            if not t:
+                continue
+            if merged and (t.startswith((":", "•", "·")) or merged[-1].endswith((":", "•", "·"))):
+                merged[-1] = (merged[-1].rstrip("•·") + (" : " if merged[-1].endswith(("•", "·")) else " ") + t.lstrip("•·")).strip()
             else:
                 merged.append(t)
-        for seg_txt in merged:
+
+        # Pair consecutive segments or split inline `[Known Label] [Value]` when OCR dropped `:`
+        i = 0
+        while i < len(merged):
+            seg_txt = merged[i]
             if ":" in seg_txt:
                 k, v = seg_txt.split(":", 1)
-                k = " ".join(k.split()).strip(" .:-")
-                v = " ".join(v.split()).strip()
-                if k and v and len(k) <= 40:
-                    nk = normalize_header(k)
-                    if nk not in seen:
-                        kv.append((k, v))
-                        seen.add(nk)
+                _add_kv(k, v)
+                i += 1
+                continue
+
+            # Try inline `[Known Label] [Value]` first when prefix matches BETTER than whole segment
+            whole_key = match_header_key(seg_txt, _KV_KNOWN_KEYS, min_score=0.62)
+            whole_score = header_similarity(seg_txt, whole_key) if whole_key else 0.0
+            parts = seg_txt.split()
+            split_done = False
+            for split_n in range(min(3, len(parts) - 1), 0, -1):
+                cand_k = " ".join(parts[:split_n])
+                cand_v = " ".join(parts[split_n:])
+                m_in = match_header_key(cand_k, _KV_KNOWN_KEYS, min_score=0.70)
+                if m_in and cand_v:
+                    in_score = header_similarity(cand_k, m_in)
+                    if in_score > whole_score + 0.05 and not match_header_key(cand_v, _KV_KNOWN_KEYS, min_score=0.65):
+                        _add_kv(m_in, cand_v)
+                        split_done = True
+                        break
+            if split_done:
+                i += 1
+                continue
+
+            # Otherwise if segment itself matches a known form KV label -> consume next segment if it isn't another label
+            if whole_key and len(seg_txt) <= 32:
+                if i + 1 < len(merged):
+                    nxt_txt = merged[i + 1]
+                    nxt_look = match_header_key(nxt_txt, _KV_KNOWN_KEYS, min_score=0.60)
+                    nxt_flat_sc = max(
+                        (SequenceMatcher(None, normalize_header(nxt_txt).replace(" ", ""), k.replace(" ", "")).ratio()
+                         for k in _KV_KNOWN_KEYS),
+                        default=0.0,
+                    )
+                    if not nxt_look and nxt_flat_sc < 0.64:
+                        _add_kv(whole_key, nxt_txt)
+                        i += 2
+                        continue
+                i += 1
+                continue
+            i += 1
     return kv
 
 
@@ -564,14 +949,21 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
         segs = _split_line_segments(ln["words"], gap_factor=2.2)
         for si, s in enumerate(segs):
             txt = s["text"].strip()
-            if txt.endswith(":"):
-                lbl = txt.rstrip(":").strip()
+            if txt.endswith((":", "•", "·")):
+                lbl = txt.rstrip(":•·").strip()
             elif txt in ("No.", "No"):
                 lbl = "No."
             elif ":" in txt and not txt.split(":", 1)[1].strip():
                 lbl = txt.split(":", 1)[0].strip()
             else:
-                continue
+                # Also match blank labels where OCR dropped `:` (when no value segment follows it)
+                m_blank = match_header_key(txt, kv_keys, min_score=0.72)
+                if not m_blank or len(txt) > 35:
+                    continue
+                if si + 1 < len(segs) and not match_header_key(segs[si + 1]["text"], kv_keys + _KV_KNOWN_KEYS, min_score=0.72):
+                    # Next segment is already a populated value (or not a blank label) -> don't overwrite unless empty
+                    continue
+                lbl = m_blank
             m_kv = match_header_key(lbl, kv_keys)
             nl = normalize_header(lbl)
             if m_kv and nl not in used_kv_targets:
@@ -590,7 +982,7 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
                 ))
 
     # 2b. Table column mapping
-    for sec in sections:
+    for si, sec in enumerate(sections):
         start_i, end_i = sec["data_range"]
         # Determine row y-bands from horizontal grid lines OR row-number tokens (`1`, `2`, ...)
         row_ys: list[tuple[float, float]] = []
@@ -604,6 +996,16 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
                 ln = lines[li]
                 if ln["words"] and re.fullmatch(r"\d{1,2}\.?", ln["words"][0][4]):
                     row_ys.append((ln["y0"] - 1.0, ln["y1"] + 2.0))
+        if not row_ys and source.table_rows:
+            # Synthesize even row bands when target template is a raster scan with blank rows
+            row_h = max(10.0, min(20.0, (sec["marker_y1"] - sec["header_y0"]) * 0.55))
+            y_lim = sections[si + 1]["header_y0"] - 4.0 if si + 1 < len(sections) else (page.rect.height * 0.9)
+            cur_y = sec["marker_y1"] + 2.0
+            for _ri in range(len(source.table_rows)):
+                if cur_y + row_h > y_lim:
+                    break
+                row_ys.append((cur_y, cur_y + row_h))
+                cur_y += row_h
 
         for c in sec["cols"]:
             col_name = c["name"]

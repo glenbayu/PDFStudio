@@ -63,7 +63,10 @@ class AllToolsPanel(QWidget):
                 btn = QToolButton()
                 btn.setObjectName("allToolsBtn")
                 btn.setDefaultAction(action)
-                btn.setText(label.replace("&", "&&"))
+                disp = label.replace("&&", "&").replace("&", "&&")
+                btn.setText(disp)
+                if action is not None:
+                    action.changed.connect(lambda _b=btn, _d=disp: _b.setText(_d))
                 if icon_name:
                     btn.setIcon(icon(icon_name, color=color_hex))
                     self._colored_btns.append((btn, icon_name, color_hex))

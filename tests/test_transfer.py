@@ -185,6 +185,87 @@ def main():
     assert not any("BLIBUK" in w[4] for w in tdoc.words(0))
     print("[ok] undo cleanly reverted pasted transfer data")
 
+    # 5. Scanned/OCR-noisy form (no colons, dropped/unparenthesized markers, typos) -> Blank image template
+    scan_src_pdf = os.path.join(tmp, "scan_noisy.pdf")
+    d1 = fitz.open()
+    d1.new_page(width=792, height=612)
+    d1.save(scan_src_pdf)
+    d1.close()
+
+    scan_dst_pdf = os.path.join(tmp, "blank_raster_tpl.pdf")
+    _build_kk_like_pdf(src_path + ".bg.pdf", include_extra_cols=True, empty_data=True)
+    # Render template to PNG and re-embed so it has 0 vector text and 0 vector drawings!
+    bg_doc = fitz.open(src_path + ".bg.pdf")
+    pix_bg = bg_doc[0].get_pixmap(dpi=150, alpha=False)
+    bg_png = os.path.join(tmp, "blank_tpl.png")
+    pix_bg.save(bg_png)
+    bg_doc.close()
+    d2 = fitz.open()
+    p2 = d2.new_page(width=842, height=595)
+    p2.insert_image(fitz.Rect(0, 0, 842, 595), filename=bg_png)
+    d2.save(scan_dst_pdf)
+    d2.close()
+
+    def _mk_ocr(lines_spec: list[tuple[float, list[tuple[float, str]]]], w=1584, h=1224, sx=2.0):
+        out_lines = []
+        for y, toks in lines_spec:
+            ws = []
+            for x0, txt in toks:
+                ws.append({"t": txt, "x": x0 * sx, "y": y * sx, "w": max(10.0, len(txt) * 6.8) * sx, "h": 9.0 * sx})
+            out_lines.append({"text": " ".join(t for _, t in toks), "words": ws})
+        return {"ok": True, "width": w, "height": h, "lines": out_lines}
+
+    noisy_src_ocr = _mk_ocr([
+        (160, [(260, "KARTU"), (340, "KELUARGA")]),
+        (185, [(110, "Nama"), (145, "Kepala"), (185, "Keluarga"), (265, "JAROT"),
+               (480, "Desa/Kelurahan"), (595, "BAHAGIA")]),
+        (198, [(110, "Alarnat"), (265, "UJUNG"), (308, "HARAPAN"),
+               (480, "Kecamatan"), (595, "BABELAN")]),
+        (211, [(110, "Kode"), (145, "Pos"), (480, "Provinsi"), (595, "JAWA"), (635, "BARAT")]),
+        (235, [(60, "Narna"), (100, "Lengkap"), (230, "NIK"), (320, "Jenis"), (358, "Kelamin"),
+               (430, "Agama"), (500, "Pendidikan")]),
+        (249, [(345, "3"), (440, "6"), (525, "7")]),
+        (264, [(60, "JAROT"), (225, "3216022106760018"), (320, "LAKI-LAKI"),
+               (430, "ISLAM"), (500, "SLTA/SEDERAJAT")]),
+        (278, [(60, "DIAH"), (100, "WAHYU"), (225, "3216025207800011"), (320, "PEREMPUAN"),
+               (430, "ISLAM"), (500, "SLTA/SEDERAJAT")]),
+    ])
+
+    scan_doc = PdfDoc()
+    scan_doc.open(scan_src_pdf)
+    scan_ext = parse_document_data(scan_doc, 0, precomputed_ocr=noisy_src_ocr, img_w=1584)
+    scan_kv = dict(scan_ext.key_values)
+    assert scan_kv.get("Nama Kepala Keluarga") == "JAROT", scan_kv
+    assert scan_kv.get("Alamat") == "UJUNG HARAPAN", scan_kv
+    assert scan_kv.get("Provinsi") == "JAWA BARAT", scan_kv
+    assert "Nama Lengkap" in scan_ext.table_headers, scan_ext.table_headers
+    assert "Pendidikan" in scan_ext.table_headers, scan_ext.table_headers
+    assert len(scan_ext.table_rows) == 2, scan_ext.table_rows
+    assert scan_ext.table_rows[0].get("NIK") == "3216022106760018", scan_ext.table_rows[0]
+
+    # Map onto image-only blank template with simulated OCR of the blank template
+    blank_tpl_ocr = _mk_ocr([
+        (92, [(80, "Nama"), (118, "Kepala"), (160, "Keluarga"), (480, "Desa/Kelurahan")]),
+        (106, [(80, "Alamat"), (480, "Kecamatan")]),
+        (135, [(65, "Nama"), (105, "Lengkap"), (258, "NIK"), (325, "Jenis"), (365, "Kelamin"),
+               (555, "Agama"), (615, "Pendidikan"), (760, "Golongan"), (818, "Darah")]),
+        (150, [(110, "(1)"), (262, "(2)"), (355, "(3)"), (570, "(6)"), (640, "(7)"), (795, "(9)")]),
+    ], w=1684, h=1190, sx=2.0)
+
+    r_tdoc = PdfDoc()
+    r_tdoc.open(scan_dst_pdf)
+    r_places = plan_template_fill(scan_ext, r_tdoc, 0, precomputed_ocr=blank_tpl_ocr, img_w=1684)
+    r_kv_targets = {p.target_header for p in r_places if p.kind == "kv" and p.enabled}
+    r_tbl_cols = {p.target_header for p in r_places if p.kind == "table" and p.enabled}
+    r_unmatched = {p.target_header for p in r_places if p.kind == "unmatched"}
+    assert "Alamat" in r_kv_targets, r_kv_targets
+    assert "Nama Kepala Keluarga" in r_kv_targets, r_kv_targets
+    assert "NIK" in r_tbl_cols and "Pendidikan" in r_tbl_cols, r_tbl_cols
+    assert "Golongan Darah" in r_unmatched, r_unmatched
+    print("[ok] noisy/scanned OCR form mapped cleanly onto rasterized blank template")
+
+    scan_doc.close()
+    r_tdoc.close()
     sdoc.close()
     tdoc.close()
     print("\nSEMUA TES TRANSFER LULUS")

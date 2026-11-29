@@ -585,17 +585,17 @@ class MainWindow(QMainWindow):
         self.act_quit = self._act("Keluar", self.close, "Ctrl+Q")
         self.act_demo = self._act("Buka Dokumen Contoh", self.open_demo, None, "open",
                                   tip="Buka PDF contoh bawaan aplikasi")
-        self.act_find_replace = self._act("Cari & Ganti…", self.search_replace, "Ctrl+H",
+        self.act_find_replace = self._act("Cari && Ganti…", self.search_replace, "Ctrl+H",
                                           "search", tip="Ganti teks massal")
         self.act_watermark = self._act("Watermark…", self.watermark, None, "text",
                                        tip="Teks miring di latar halaman")
         self.act_pagenum = self._act("Nomor Halaman…", self.page_numbers, None, "first")
-        self.act_header = self._act("Header & Footer…", self.header_footer, None, "text")
+        self.act_header = self._act("Header && Footer…", self.header_footer, None, "text")
         self.act_sanitize = self._act("Bersihkan Dokumen…", self.sanitize, None, "trash")
         self.act_ocr = self._act("OCR Halaman Scan…", self.ocr_document, None, "search",
                                  tip="Tambah layer teks ke PDF hasil scan (OCR Windows/Tesseract)")
         self.act_scan_transfer = self._act(
-            "Scan & Tempel Data…", self.scan_and_open_transfer, None, "text",
+            "Scan && Tempel Data…", self.scan_and_open_transfer, None, "text",
             tip="Scan ringkasan & tabel lalu tempel sesuai nama kolom ke template kosong")
         self.act_unhighlight = self._act(
             "Hapus Latar Stabilo (Flatten)…", self.remove_flattened_highlight, None,
@@ -3010,21 +3010,77 @@ class MainWindow(QMainWindow):
         from core import ocr as _winocr
         if not _winocr.available():
             return None, 0.0
-        pix = self.doc.doc[pno].get_pixmap(dpi=250, alpha=False)
+        pix = self.doc.doc[pno].get_pixmap(dpi=300, alpha=False)
         img_w = float(pix.width)
         fd, png = tempfile.mkstemp(prefix="pdfstudio_xfer_", suffix=".png")
         os.close(fd)
         pix.save(png)
+        fd2, png_enh = tempfile.mkstemp(prefix="pdfstudio_xfer_enh_", suffix=".png")
+        os.close(fd2)
+        try:
+            os.unlink(png_enh)
+        except Exception:
+            pass
+
+        def _make_contrast_red(src_path: str, dst_path: str) -> bool:
+            img = QImage(src_path).convertToFormat(QImage.Format_ARGB32)
+            if img.isNull():
+                return False
+            w, h = img.width(), img.height()
+            r_bytes = memoryview(img.bits())[2::4]
+            hist = [0] * 256
+            for b in r_bytes:
+                hist[b] += 1
+            total = w * h
+            lo_t, hi_t = int(total * 0.01), int(total * 0.82)
+            acc = 0
+            lo = 0
+            for i, c in enumerate(hist):
+                acc += c
+                if acc >= lo_t:
+                    lo = i
+                    break
+            acc = 0
+            hi = 255
+            for i, c in enumerate(hist):
+                acc += c
+                if acc >= hi_t:
+                    hi = i
+                    break
+            if hi <= lo + 10:
+                lo, hi = 0, 255
+            lut = bytes(
+                0 if i <= lo else (255 if i >= hi else int((i - lo) * 255 / (hi - lo)))
+                for i in range(256)
+            )
+            gray = QImage(w, h, QImage.Format_Grayscale8)
+            g_mv = memoryview(gray.bits())
+            bpl = gray.bytesPerLine()
+            mapped = bytes(lut[b] for b in r_bytes)
+            if bpl == w:
+                g_mv[:w * h] = mapped
+            else:
+                for y in range(h):
+                    g_mv[y * bpl:y * bpl + w] = mapped[y * w:(y + 1) * w]
+            return gray.save(dst_path)
 
         def _work(worker):
             worker.report(0, 0, f"Menjalankan OCR halaman {pno + 1}…")
             try:
-                return _winocr.recognize(png)
+                res = _winocr.recognize(png)
+                if not res.get("lines") and _make_contrast_red(png, png_enh):
+                    worker.report(0, 0, f"Meningkatkan kontras scan halaman {pno + 1}…")
+                    res2 = _winocr.recognize(png_enh)
+                    if res2.get("lines"):
+                        return res2
+                return res
             finally:
-                try:
-                    os.unlink(png)
-                except Exception:
-                    pass
+                for tmp_f in (png, png_enh):
+                    try:
+                        if os.path.exists(tmp_f):
+                            os.unlink(tmp_f)
+                    except Exception:
+                        pass
 
         ok, data = run_in_background(
             self, "OCR Halaman Scan",
@@ -3049,10 +3105,15 @@ class MainWindow(QMainWindow):
         self.transfer_panel.set_data(res)
         self.dock_transfer.raise_()
         self._sync_rail_buttons()
-        self.hint_label.setText(
-            f"Scan selesai: {len(res.key_values)} header, "
-            f"{len(res.table_headers)} kolom, {len(res.table_rows)} baris."
-        )
+        if res.key_values or res.table_headers or res.table_rows:
+            self.hint_label.setText(
+                f"Scan selesai: {len(res.key_values)} header, "
+                f"{len(res.table_headers)} kolom, {len(res.table_rows)} baris."
+            )
+        else:
+            self.hint_label.setText(
+                f"Scan selesai: {len(res.raw_lines)} baris teks terbaca (lihat tab Salinan)."
+            )
 
     def fill_template_from_transfer(self):
         if not self.doc.is_open or self._transfer_data is None:
