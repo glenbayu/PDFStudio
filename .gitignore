@@ -8,3 +8,5 @@ tests/welcome*.png
 tests/fonttest.png
 tests/btn.png
 *.spec.bak
+native/target/
+native/pdfstudio-smoke.png

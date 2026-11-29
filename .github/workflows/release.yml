@@ -21,6 +21,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install Inno Setup 6
         shell: pwsh
         run: |
@@ -33,22 +36,29 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-      - name: Run full test suite
+      - name: Run backend and workflow regression tests
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONIOENCODING: utf-8
         run: |
           .\.venv\Scripts\python.exe tests\test_core.py
-          .\.venv\Scripts\python.exe tests\test_ui.py
+          .\.venv\Scripts\python.exe tests\test_native_backend.py
           .\.venv\Scripts\python.exe tests\test_interactions.py
           .\.venv\Scripts\python.exe tests\test_desktop_standards.py
+          .\.venv\Scripts\python.exe tests\test_transfer.py
           .\.venv\Scripts\python.exe tests\test_security.py
 
       - name: Build portable & Setup Wizard (.exe)
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File build.ps1
+
+      - name: Verify packaged native UI
+        shell: pwsh
+        run: |
+          $env:PDFSTUDIO_FRONTEND = Join-Path $pwd 'dist\PDFStudio\PDFStudio.exe'
+          .\.venv\Scripts\python.exe tests\test_ui.py
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

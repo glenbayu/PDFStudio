@@ -2,11 +2,11 @@
 
 PDF reader & editor desktop untuk Windows: buka banyak dokumen sekaligus (multi-tab), edit teks langsung di atas kertas, anotasi, OCR halaman scan, isi & buat formulir, kelola halaman/gambar, ekspor Word (`.docx`), kunci password AES-256, serta tanda tangan digital PAdES & verifikasinya — tanpa langganan.
 
-Dibangun dengan **Python + PySide6 (Qt) + PyMuPDF + pyHanko**.
+Frontend desktop dibangun dengan **Rust + egui/eframe**. Mesin dokumen tetap **Python + PyMuPDF + pyHanko**, berjalan dalam proses terpisah. PySide6 dipakai oleh layanan cetak/gambar, bukan sebagai window editor.
 
 ![ikon](assets/app.ico)
 
-## Download (Windows 64-bit)
+## Download rilis stabil (Windows 64-bit)
 
 - **Installer Wizard (.exe) — Direkomendasikan:**
   [**Download PDFStudio-Setup-1.2.exe**](https://github.com/glenbayu/PDFStudio/releases/latest/download/PDFStudio-Setup-1.2.exe)
@@ -16,12 +16,14 @@ Dibangun dengan **Python + PySide6 (Qt) + PyMuPDF + pyHanko**.
 > Klik dua kali **`PDFStudio-Setup-1.2.exe`** untuk menjalankan wizard instalasi Windows (tanpa perlu hak Admin, mendukung shortcut Desktop/Start Menu dan integrasi *Open with* / *Default Apps* untuk file `.pdf`).
 > Jika Windows SmartScreen menampilkan peringatan karena `.exe` belum ditandatangani sertifikat komersial, klik **More info → Run anyway**.
 
+Source saat ini memakai frontend native hybrid **2.0**. Tautan download di atas tetap menunjuk rilis stabil **1.2** sampai paket baru diterbitkan.
+
 ## Fitur
 
 | Kategori | Fitur |
 |---|---|
-| Workspace & Desktop | Multi-tab (`Ctrl+W`, `Ctrl+Tab`), single-instance IPC (buka PDF dari Explorer langsung di tab baru), asosiasi file `.pdf`, simpan layout panel dock, layar awal dengan Dokumen Terbaru, pantau perubahan file eksternal (*reload banner*) |
-| Melihat | Gulir kontinu, satu halaman, **dua halaman berdampingan (Two-Page)**, filter baca **Normal / Mode Malam / Sepia**, hyperlink klik-langsung (tautan internal & eksternal dengan konfirmasi keamanan), zoom (`Ctrl+scroll`), fit width/page, thumbnail halaman, mode baca (`F11`), tema gelap/terang |
+| Workspace & Desktop | Multi-tab (`Ctrl+W` untuk menutup tab), single-instance IPC (buka PDF dari Explorer langsung di tab baru), asosiasi file `.pdf`, panel yang bisa diubah ukuran/sisinya, layar awal dengan Dokumen Terbaru, pantau perubahan file eksternal (*reload banner*) |
+| Melihat | Gulir kontinu, satu halaman, **dua halaman berdampingan (Two-Page)**, filter baca **Normal / Mode Malam / Sepia**, hyperlink internal & eksternal dengan konfirmasi keamanan, zoom (`Ctrl+scroll`), fit width, thumbnail halaman, tema gelap/terang |
 | Anotasi | Sorot, garis bawah, coret, squiggly, catatan tempel, tinta bebas, kotak, elips, garis, panah, callout, stempel teks, gambar |
 | Kelola anotasi | Pilih dengan klik, pindahkan dengan drag, ubah ukuran lewat 8 handle, ubah warna/isi/opasitas, hapus (`Delete`), panel Komentar |
 | Edit teks | Edit paragraf multi-baris langsung di atas kertas (mendukung indentasi baris pertama, rata kanan-kiri *justify*, gaya campuran **tebal**/*miring* + `Ctrl+B`/`Ctrl+I`, `Enter` simpan, `Shift+Enter` baris baru, `Esc` batal). Font asli & fallback TTF Windows dipakai ulang tanpa shadow latar |
@@ -29,12 +31,12 @@ Dibangun dengan **Python + PySide6 (Qt) + PyMuPDF + pyHanko**.
 | Tanda tangan | Pustaka tanda tangan tersimpan persisten (`%LOCALAPPDATA%\PDFStudio\signatures`), gambar di layar / impor PNG |
 | TTD digital | Tanda tangan PAdES multi-penanda tangan dengan sertifikat `.pfx`/`.p12` (bisa buat self-signed), **banner & dialog Verifikasi Tanda Tangan** (cek integritas & deteksi tamper) |
 | Formulir | Isi field AcroForm (teks, checkbox, radio, dropdown) & **Pembuat Field Formulir** baru di halaman |
-| Halaman & Gambar | Putar, **Potong Margin / Auto-Crop**, hapus, sisip halaman kosong, pindah urutan (drag di thumbnail), duplikat, sisip halaman dari PDF lain, ambil/pisah, gabung PDF, **Buat PDF dari Gambar**, **Kelola Gambar Halaman** (ganti, ekstrak, hapus gambar tertanam) |
+| Halaman & Gambar | Putar, **Potong Margin / Auto-Crop**, hapus, sisip halaman kosong, pindah urutan, duplikat, sisip halaman dari PDF lain, ambil/pisah, gabung PDF, **Buat PDF dari Gambar**, ganti/ekstrak/hapus gambar tertanam |
 | Tata letak dokumen | Watermark teks (tetap bisa diseleksi), nomor halaman, header & footer dengan placeholder `{page}`/`{total}`/`{title}`/`{date}` |
 | Navigasi dokumen | Outline/bookmark (buat dari daftar halaman), panel outline, tautan halaman, lampiran (embed & ekstrak file dengan sanitasi nama) |
-| Produktivitas | Command palette (`Ctrl+K`), proses banyak file sekaligus (batch), bandingkan teks dua PDF, sanitasi metadata/JavaScript/lampiran, background `QThread` worker untuk operasi berat |
+| Produktivitas | Command palette (`Ctrl+K`), proses banyak file sekaligus (batch), bandingkan teks dua PDF, sanitasi metadata/JavaScript/lampiran; pekerjaan mesin dokumen tidak memblokir proses UI |
 | Ekspor & Berkas | Simpan / Simpan Sebagai (atomic lintas drive/NAS), kompres, **Ekspor ke Word (`.docx`)**, **Ekspor ke Teks (`.txt`)**, ekspor PNG, properti dokumen, cetak (rentang halaman & batas 300 DPI) |
-| Keamanan | Proteksi password AES-256 + izin cetak/salin/ubah, hapus password, OCR in-memory tanpa skrip `%TEMP%`, hardening IPC `UserAccessOption`, konfirmasi tautan eksternal |
+| Keamanan | Proteksi password AES-256 + izin cetak/salin/ubah, hapus password, OCR in-memory tanpa skrip `%TEMP%`, stdio privat untuk backend dan token acak untuk single-instance IPC, konfirmasi tautan eksternal |
 | Pemulihan | Autosave snapshot berkala + dialog pulihkan otomatis kalau aplikasi mati mendadak |
 | Scan | OCR halaman hasil scan (bawaan Windows 10/11 atau Tesseract) menambah layer teks agar bisa dicari, disalin, dan diedit |
 | Lain | Undo/redo (20 langkah), drag & drop banyak PDF / gambar, redaksi permanen, flatten anotasi, hapus latar stabilo / shadow abu-abu |
@@ -54,13 +56,11 @@ Jalankan langsung `dist\PDFStudio\PDFStudio.exe` — tidak perlu instalasi.
 
 ## Edit teks langsung di halaman
 
-1. Pilih alat **Edit Teks** (ikon huruf T dengan kursor).
+1. Klik **Edit a PDF** di All tools atau pilih tab **Edit**.
 2. **Klik teks yang mau diubah** — kotak edit langsung muncul menimpa paragraf itu,
    tanpa dialog popup dan tanpa perlu menyeleksi teks dulu.
 3. Ketik penggantinya. **Enter** = simpan, **Shift+Enter** = baris baru, **Esc** = batal.
 4. Klik di luar kotak juga otomatis menyimpan.
-5. Kalau kamu men-drag di dalam satu paragraf (kebiasaan versi lama), editor di halaman
-   tetap yang terbuka. Drag mulai dari area kosong untuk mengganti blok lewat dialog.
 
 Paragraf multi-baris ikut ditata ulang. Kalau teks baru lebih panjang, baris akan
 turun dan bisa menutupi konten di bawahnya — koreksi pendek lebih aman.
@@ -69,88 +69,71 @@ turun dan bisa menutupi konten di bawahnya — koreksi pendek lebih aman.
 
 | Tombol | Aksi |
 |---|---|
-| Ctrl+O / Ctrl+S / Ctrl+Shift+S | Buka / Simpan / Simpan Sebagai |
-| Ctrl+Z / Ctrl+Y | Undo / Redo |
-| Ctrl+F / Ctrl+H | Cari / Cari & ganti |
-| Ctrl+K | Command palette |
+| Ctrl+O / Ctrl+N | Buka / buat PDF baru |
+| Ctrl+S / Ctrl+Shift+S | Simpan / Simpan Sebagai |
+| Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Undo / Redo |
+| Ctrl+F | Cari dalam dokumen |
+| Ctrl+K | Cari alat dan perintah |
+| Ctrl+, | Preferences |
 | Ctrl+P | Cetak |
-| Ctrl++ / Ctrl+- | Zoom |
-| Ctrl+0 / Ctrl+1 / Ctrl+2 | Fit page / ukuran asli / fit width |
-| Ctrl+[ / Ctrl+] | Putar halaman kiri / kanan |
-| Alt+Up / Alt+Down | Pindah urutan halaman |
-| PgUp / PgDn, Ctrl+Home/End | Navigasi halaman |
-| Ctrl+C, Ctrl+A | Salin teks terpilih, pilih semua teks |
-| Ctrl+drag, Space | Geser halaman |
-| Scroll roda mouse | Geser dokumen (gulir kontinu) |
+| Ctrl+0 | Fit width |
+| Ctrl+scroll | Zoom dokumen |
+| PgUp / PgDn, Left / Right, Home / End | Navigasi halaman |
+| V / H | Seleksi / geser halaman |
+| Ctrl+C | Salin teks terpilih |
 | Delete | Hapus anotasi terpilih |
-| F1 / F11 | Daftar shortcut / mode baca |
+| F1 | Daftar shortcut aktif |
 | Esc | Batalkan gesture / tutup editor teks |
 
-## Tips v1.2
+## Tips UI native
 
-- **Pindah/ubah anotasi**: pakai alat **Pilih**, klik anotasi, lalu drag badan untuk
-  memindahkan atau tarik salah satu dari 8 handle untuk mengubah ukuran.
-  Klik kanan untuk menu properti/hapus.
-- **Watermark & nomor halaman** ditulis sebagai teks asli, jadi tetap bisa
-  dicari/diseleksi dan ikut tersimpan saat PDF dibuka di aplikasi lain.
-- **Header/footer** mendukung placeholder `{page}`, `{total}`, `{title}`, `{date}`.
-- **Bandingkan PDF** menampilkan baris teks yang ditambah/dihapus per halaman.
-- **Lampiran** bisa disisipkan dan diekstrak lagi tanpa mengubah tampilan halaman.
-- **Mode baca (F11)** menyembunyikan menu, panel, dan tool rail untuk fokus membaca.
-- **Gulir kontinu**: scroll roda mouse menggeser dokumen seperti Acrobat; halaman
-  aktif mengikuti posisi tengah layar.
-- **Render bertahap**: halaman aktif digambar langsung, tetangganya menyusul di
-  sela event loop supaya UI tidak membeku.
-- **Autosave**: snapshot otomatis tiap 45 detik; kalau aplikasi mati mendadak,
-  dialog pemulihan muncul saat dibuka lagi.
-- **OCR scan**: Dokumen → OCR Halaman Scan… memakai OCR bawaan Windows 10/11,
-  jadi tidak wajib install Tesseract. Kalau Tesseract terpasang, itu yang dipakai.
-  Cukup klik alat **Edit Teks** di halaman scan → PDF Studio menawarkan OCR untuk
-  halaman itu, lalu klik teksnya lagi untuk mengedit (tulisan baru ditulis di
-  atas area scan, jadi tampilannya tidak identik dengan font asli).
-- **Stabilo yang menempel di halaman**: kalau blok kuning tetap ada setelah
-  anotasi dihapus, itu bagian dari isi halaman (di-*flatten* oleh aplikasi lain).
-  Pakai Dokumen → **Hapus Latar Stabilo (Flatten)…** — warna latar diubah jadi
-  putih, teks di atasnya tetap utuh. Stabilo dari file mana pun bisa dihapus;
-  untuk anotasi, klik kanan → Hapus anotasi / Hapus semua anotasi di halaman.
-- **Command palette (Ctrl+K)** mencari semua perintah berdasarkan nama.
+- **All tools** menampilkan tugas utama seperti Export a PDF, Fill & Sign, Organize pages, dan Scan & OCR. **View more**, kolom pencarian, serta `Ctrl+K` membuka seluruh alat.
+- **Quick tools** dapat dipindahkan. Tambah atau urutkan alat favorit lewat **Preferences → Quick tools**; tema, skala, panel, autosave, dan tampilan dokumen juga diatur di Preferences.
+- **Pindah/ubah anotasi**: pakai alat seleksi (`V`), klik anotasi, lalu drag badan atau salah satu dari delapan handle. Panel Comments menyediakan daftar komentar lintas halaman.
+- **Combine files** dapat dipakai tanpa membuka dokumen dahulu. Pilih PDF sumber, atur urutan pada daftar path, lalu pilih berkas keluaran; sumber tidak diubah.
+- **Watermark**, nomor halaman, dan header/footer ditulis sebagai teks asli yang ikut tersimpan. Header/footer mendukung `{page}`, `{total}`, `{title}`, `{date}`.
+- **Autosave** menyimpan snapshot semua tab yang berubah. Interval diatur lewat Preferences; pemulihan ditawarkan saat aplikasi dibuka kembali.
+- **OCR scan**: pilih **Scan & OCR**, jalankan OCR, lalu pilih **Edit a PDF** untuk mengedit teksnya. OCR memakai Tesseract bila tersedia, atau OCR bawaan Windows 10/11.
+- **Stabilo yang menempel di halaman**: jika blok kuning tetap ada setelah anotasi dihapus, cari **Remove Highlight Bands** lewat `Ctrl+K`; alat ini membersihkan latar stabilo yang sudah menjadi isi halaman.
+
 
 ## Build dari source
 
 ```powershell
-# butuh Python 3.10–3.13 (64-bit)
+# butuh Python 3.12 64-bit, Rust >=1.95, Microsoft C++ Build Tools, dan Inno Setup 6
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 Hasil:
-- `dist\PDFStudio-Setup-1.2.exe` (Setup Wizard Windows native via Inno Setup 6)
-- `dist\PDFStudio\PDFStudio.exe` (portable, folder)
-- `dist\PDFStudio-Setup-1.2.zip` (paket zip)
+- `dist\PDFStudio-Setup-2.0.exe` (Setup Wizard Windows native via Inno Setup 6)
+- `dist\PDFStudio\PDFStudio.exe` (frontend Rust + backend Python yang sudah dibundel)
+- `dist\PDFStudio-Setup-2.0.zip` (paket zip; tidak membutuhkan Python/Rust pada PC pengguna)
 
-Build manual:
+Menjalankan source untuk pengembangan:
 
 ```powershell
-python -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe packaging\make_icon.py assets\app.ico
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging\PDFStudio.spec
+.\run-native.ps1 sample\demo.pdf
 ```
+
+Setelah frontend dibuild, `.\.venv\Scripts\python.exe app.py [file.pdf]` juga membukanya. `build.ps1 -SkipInstaller` membuat paket portable tanpa Inno Setup.
 
 ## Struktur project
 
 ```
-app.py                 entry point
-core/pdfdoc.py         mesin PDF (PyMuPDF): anotasi, teks, watermark, outline, lampiran
-ui/main_window.py      window, menu, toolbar, tool rail, panel, controller
-ui/viewer.py           kanvas halaman: render, seleksi teks, gesture, anotasi
-ui/dialogs.py          dialog inti (teks, tanda tangan, password, sertifikat, tentang)
-ui/tools_dialogs.py    dialog v1.1 (watermark, nomor halaman, stempel, bandingkan, batch)
-ui/palette.py          command palette (Ctrl+K)
-ui/thumbnails.py       panel thumbnail + drag urutan + menu konteks
-ui/theme.py            ikon vektor + tema gelap/terang
-tests/                 tes headless (core, UI, interaksi mouse, installer)
-packaging/             spec PyInstaller, versi, generator ikon
-installer/             skrip install/uninstall
+native/src/            frontend Rust: window, panel, kanvas, preferences, dialog
+native/src/bridge.rs   koneksi privat ke proses Python (stdin/stdout)
+native/src/main.rs     startup Windows, single-instance, self-test
+backend.py            entry point proses mesin dokumen
+core/native_backend.py session dokumen, operasi, rendering dan kontrak IPC
+core/pdfdoc.py        mesin PDF (PyMuPDF): anotasi, teks, halaman, tanda tangan
+core/transfer.py      scan, pemetaan header/tabel dan tempel data ke template
+core/exporter.py      ekspor Word dan teks
+core/recovery.py      autosave dan pemulihan dokumen
+tests/                kontrak mesin, IPC, UI native dan regresi fitur
+packaging/            bundle backend Python
+installer/            skrip install/uninstall Windows
 ```
 
 ## Tes
@@ -161,6 +144,8 @@ installer/             skrip install/uninstall
 .\.venv\Scripts\python.exe tests\test_interactions.py
 .\.venv\Scripts\python.exe tests\test_desktop_standards.py
 .\.venv\Scripts\python.exe tests\test_security.py
+.\.venv\Scripts\python.exe tests\test_transfer.py
+.\.venv\Scripts\python.exe tests\test_native_backend.py
 ```
 
 ## Batasan yang perlu diketahui
@@ -186,6 +171,7 @@ installer/             skrip install/uninstall
   mendistribusikan aplikasi ini ke publik, kamu wajib merilis source-nya di bawah AGPL
   atau membeli lisensi komersial PyMuPDF.
 - **PySide6/Qt** berlisensi LGPL-3.0; **pyHanko** MIT; **cryptography** Apache-2.0/BSD.
+- Frontend **egui/eframe** berlisensi MIT atau Apache-2.0. Desain UI diadaptasi dari [PDFCraft](https://github.com/storytold/pdfcraft), tanpa merek/logo ArtCraft. Font Inter/JetBrains Mono berlisensi OFL-1.1 dan ikon Lucide ISC/MIT; teks lisensi disertakan di `native/assets/`.
 - Teks lisensi AGPL lengkap ada di `LICENSE`; daftar komponen pihak ketiga ada di
   `THIRD-PARTY.md`.
 - Gunakan hanya pada dokumen yang kamu berhak modifikasi. Aplikasi ini tidak membobol

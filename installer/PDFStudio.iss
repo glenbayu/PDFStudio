@@ -1,6 +1,6 @@
 ; PDF Studio - Inno Setup 6 Installer Script (per-user, no admin required)
 #define MyAppName "PDF Studio"
-#define MyAppVersion "1.2"
+#define MyAppVersion "2.0"
 #define MyAppPublisher "PDF Studio"
 #define MyAppExeName "PDFStudio.exe"
 #define MyAppProgId "PDFStudio.Document"
@@ -43,6 +43,8 @@ Source: "..\dist\PDFStudio\*"; DestDir: "{app}"; Flags: ignoreversion recursesub
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\native\assets\fonts\OFL-*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\native\assets\icons\LICENSE-lucide.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "PDF reader & editor desktop"

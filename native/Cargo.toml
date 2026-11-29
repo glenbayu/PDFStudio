@@ -1,0 +1,32 @@
+[package]
+name = "pdfstudio-native"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.95"
+build = "build.rs"
+description = "Native PDF Studio frontend with a private Python document engine"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "PDFStudio"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "=0.37.0", default-features = false, features = ["glow", "default_fonts", "accesskit", "persistence", "clipboard", "links", "wayland", "x11"] }
+egui = { version = "=0.37.0", features = ["serde"] }
+egui_extras = { version = "=0.37.0", features = ["svg", "image", "file"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2.7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.15"
+getrandom = "0.4"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

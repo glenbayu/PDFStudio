@@ -1,83 +1,75 @@
-# PDF Studio - satu perintah untuk build + installer
+# Build the Rust frontend and bundle the Python engine into a per-user Windows application.
+param([switch]$SkipInstaller)
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$root = $PSScriptRoot
 Set-Location $root
+$version = '2.0'
 
-Write-Host "== 1/5 Menyiapkan virtual environment ==" -ForegroundColor Cyan
-if (-not (Test-Path '.venv\Scripts\python.exe')) {
-    $py = 'py'
-    try { & py -3.12 --version | Out-Null } catch { $py = 'python' }
-    & $py -3.12 -m venv .venv
+function Invoke-Checked([scriptblock]$Command, [string]$Description) {
+    & $Command
+    if ($LASTEXITCODE -ne 0) { throw "$Description gagal (exit $LASTEXITCODE)." }
 }
 
-Write-Host "== 2/5 Memasang dependensi ==" -ForegroundColor Cyan
-& .\.venv\Scripts\python.exe -m pip install --upgrade pip | Out-Null
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Write-Host '== 1/5 Python backend ==' -ForegroundColor Cyan
+$python = Join-Path $root '.venv\Scripts\python.exe'
+if (-not (Test-Path $python)) {
+    Invoke-Checked { py -3.12 -m venv .venv } 'Pembuatan virtual environment'
+}
+Invoke-Checked { & $python -m pip install -r requirements.txt } 'Instalasi dependensi Python'
+Invoke-Checked { & $python sample\make_demo.py sample\demo.pdf } 'Pembuatan contoh PDF'
 
-Write-Host "== 3/5 Membuat ikon ==" -ForegroundColor Cyan
-& .\.venv\Scripts\python.exe packaging\make_icon.py assets\app.ico
+Write-Host '== 2/5 Rust frontend ==' -ForegroundColor Cyan
+$cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+if (-not $cargo) { $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
+if (-not (Test-Path $cargo)) { throw 'Rust/Cargo tidak ditemukan. Install Rust stable dan Microsoft C++ Build Tools.' }
+Invoke-Checked { & $cargo build --release --locked --manifest-path native\Cargo.toml } 'Build frontend Rust'
 
-Write-Host "== 4/5 Build executable (PyInstaller) ==" -ForegroundColor Cyan
-& .\.venv\Scripts\python.exe sample\make_demo.py sample\demo.pdf
-& .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging\PDFStudio.spec
-if (-not (Test-Path 'dist\PDFStudio\PDFStudio.exe')) { throw 'Build gagal: exe tidak ditemukan.' }
+Write-Host '== 3/5 Bundle hybrid ==' -ForegroundColor Cyan
+Invoke-Checked { & $python -m PyInstaller --noconfirm --clean --distpath dist\backend-build --workpath build\backend packaging\PDFStudio.spec } 'Bundle backend Python'
+$bundle = Join-Path $root 'dist\PDFStudio'
+# Only replace generated application output, never user settings or installed copies.
+if (Test-Path $bundle) { Remove-Item $bundle -Recurse -Force }
+New-Item -ItemType Directory -Path $bundle | Out-Null
+Copy-Item 'native\target\release\PDFStudio.exe' $bundle
+Copy-Item 'dist\backend-build\PDFStudioBackend' (Join-Path $bundle 'backend') -Recurse
+New-Item -ItemType Directory -Path (Join-Path $bundle 'sample') | Out-Null
+Copy-Item 'sample\demo.pdf' (Join-Path $bundle 'sample')
+Copy-Item 'LICENSE','THIRD-PARTY.md','README.md' $bundle
+Copy-Item 'native\assets\fonts\OFL-*.txt','native\assets\icons\LICENSE-lucide.txt' $bundle
+Copy-Item 'native\assets\licenses' (Join-Path $bundle 'licenses') -Recurse
+Invoke-Checked {
+    tar.exe --exclude='native/target' --exclude='__pycache__' --exclude='*.pyc' -czf (Join-Path $bundle 'source.tar.gz') -C $root app.py backend.py requirements.txt build.ps1 run-native.ps1 README.md LICENSE THIRD-PARTY.md core native packaging installer assets sample tests
+} 'Arsip source aplikasi'
+Invoke-Checked { & $python packaging\trim.py (Join-Path $bundle 'backend') } 'Perampingan backend'
 
-Write-Host "     merampingkan bundle Qt..." -ForegroundColor DarkGray
-& .\.venv\Scripts\python.exe packaging\trim.py dist\PDFStudio
-
-Write-Host "     self-test executable..." -ForegroundColor DarkGray
-$proc = Start-Process -FilePath 'dist\PDFStudio\PDFStudio.exe' -ArgumentList '--selftest' -PassThru -Wait
-$log = Join-Path $env:TEMP 'pdfstudio_selftest.txt'
-if ($proc.ExitCode -ne 0) {
+Write-Host '== 4/5 Self-test paket ==' -ForegroundColor Cyan
+$process = Start-Process (Join-Path $bundle 'PDFStudio.exe') -ArgumentList '--selftest' -PassThru -Wait
+if ($process.ExitCode -ne 0) {
+    $log = Join-Path $env:TEMP 'pdfstudio_selftest.txt'
     if (Test-Path $log) { Get-Content $log }
-    throw 'Self-test executable gagal.'
-}
-Write-Host "     self-test lulus." -ForegroundColor Green
-
-Write-Host "== 5/5 Membuat paket installer ==" -ForegroundColor Cyan
-$iscc = @(
-    (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
-    'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-    'C:\Program Files\Inno Setup 6\ISCC.exe'
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $iscc) {
-    $cmd = Get-Command iscc -ErrorAction SilentlyContinue
-    if ($cmd) { $iscc = $cmd.Source }
+    throw 'Self-test paket hybrid gagal.'
 }
 
-$setupExe = 'dist\PDFStudio-Setup-1.2.exe'
-if ($iscc -and (Test-Path 'installer\PDFStudio.iss')) {
-    Write-Host "     mengompilasi Windows Setup (.exe) via Inno Setup..." -ForegroundColor DarkGray
-    if (Test-Path $setupExe) { Remove-Item $setupExe -Force }
-    & $iscc /Q 'installer\PDFStudio.iss'
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setupExe)) {
-        throw 'Kompilasi Inno Setup gagal.'
-    }
+Write-Host '== 5/5 Paket distribusi ==' -ForegroundColor Cyan
+if (-not $SkipInstaller) {
+    $iscc = @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+        'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+        'C:\Program Files\Inno Setup 6\ISCC.exe'
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $iscc) { $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source }
+    if (-not $iscc) { throw 'Inno Setup 6 tidak ditemukan. Install Inno Setup atau gunakan -SkipInstaller untuk paket portable.' }
+    Invoke-Checked { & $iscc /Q 'installer\PDFStudio.iss' } 'Build Setup Wizard'
 }
-
-$stage = 'dist\setup-stage'
+$stage = Join-Path $root 'dist\setup-stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage | Out-Null
-Copy-Item 'dist\PDFStudio' (Join-Path $stage 'PDFStudio') -Recurse
-Copy-Item 'installer\install.ps1' $stage
-Copy-Item 'installer\uninstall.ps1' $stage
-Copy-Item 'installer\Install PDF Studio.cmd' $stage
-Copy-Item 'README.md' $stage
-Copy-Item 'LICENSE' $stage
-Copy-Item 'THIRD-PARTY.md' $stage
-$zip = 'dist\PDFStudio-Setup-1.2.zip'
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
-Remove-Item $stage -Recurse -Force
-if (Test-Path 'build') { Remove-Item 'build' -Recurse -Force }
-
-$zipSize = [math]::Round((Get-Item $zip).Length / 1MB, 1)
-Write-Host ""
-Write-Host "SELESAI" -ForegroundColor Green
-Write-Host "  Portable     : dist\PDFStudio\PDFStudio.exe"
-if (Test-Path $setupExe) {
-    $exeSize = [math]::Round((Get-Item $setupExe).Length / 1MB, 1)
-    Write-Host "  Setup Wizard : $setupExe ($exeSize MB)"
+try {
+    Copy-Item $bundle (Join-Path $stage 'PDFStudio') -Recurse
+    Copy-Item 'installer\install.ps1','installer\uninstall.ps1','installer\Install PDF Studio.cmd' $stage
+    Copy-Item 'README.md','LICENSE','THIRD-PARTY.md' $stage
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist\PDFStudio-Setup-$version.zip" -Force
+} finally {
+    Remove-Item $stage -Recurse -Force
 }
-Write-Host "  Zip Portable : $zip ($zipSize MB)"
-exit 0
+Write-Host "Selesai: dist\PDFStudio\PDFStudio.exe dan dist\PDFStudio-Setup-$version.zip" -ForegroundColor Green

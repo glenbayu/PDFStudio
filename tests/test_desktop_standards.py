@@ -1,415 +1,276 @@
-"""Regression & feature tests for Phase 1-3 desktop standards upgrades."""
+"""Desktop feature contracts exercised through the real native JSONL sidecar."""
 from __future__ import annotations
 
-import os
+from pathlib import Path
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-if "PDFSTUDIO_RECOVERY_DIR" not in os.environ:
-    os.environ["PDFSTUDIO_RECOVERY_DIR"] = tempfile.mkdtemp(prefix="pdfrec_std_")
-if "PDFSTUDIO_SIGNATURES_DIR" not in os.environ:
-    os.environ["PDFSTUDIO_SIGNATURES_DIR"] = tempfile.mkdtemp(prefix="pdfsig_std_")
-if os.name == "nt" and "QT_QPA_FONTDIR" not in os.environ:
-    os.environ["QT_QPA_FONTDIR"] = os.path.join(
-        os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pymupdf as fitz
-from PySide6.QtCore import QPoint, QThread, Qt
-from PySide6.QtGui import QColor, QImage
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
-
-import app as app_mod
-from core.exporter import export_docx, export_text
-from core.pdfdoc import PdfDoc, create_pdf_from_images, make_self_signed_pfx
-from core import signatures as sigstore
+from native_client import NativeClient
 from sample.make_demo import build
-from ui import theme
-from ui.dialogs import SignatureDialog, SignatureVerifyDialog
-from ui.main_window import MainWindow
-from ui.tools_dialogs import AddFormFieldDialog, CropDialog, PageImagesDialog
-from ui.workers import run_in_background
+
+
+def make_image(path, width, height, color):
+    with fitz.open() as doc:
+        page = doc.new_page(width=width, height=height)
+        page.draw_rect(page.rect, color=None, fill=color)
+        page.get_pixmap(alpha=False).save(str(path))
+
+
+def test_workspace_recovery(tmp):
+    paths = [tmp / "workspace1.pdf", tmp / "workspace2.pdf"]
+    for path in paths:
+        build(str(path))
+    with NativeClient(tmp / "workspace_rpc") as client:
+        documents = [client.request("open", path=str(path)) for path in paths]
+        assert documents[0]["id"] != documents[1]["id"]
+        assert client.request("open", path=str(paths[0].parent / "." / paths[0].name))["id"] == documents[0]["id"]
+        assert len(client.request("state")["documents"]) == 2
+        for index, doc in enumerate(documents):
+            client.execute(doc["id"], "add_note", page=0, point=[120, 120], text=f"recover tab {index}")
+        saved = client.request("autosave")
+        assert set(saved["saved"]) == {doc["id"] for doc in documents}, saved
+        snapshots = client.request("hello")["recovery"]
+        assert {Path(entry["original"]) for entry in snapshots} == set(paths), snapshots
+        for index, path in enumerate(paths):
+            entry = next(entry for entry in snapshots if Path(entry["original"]) == path)
+            with fitz.open(entry["snapshot"]) as snapshot:
+                assert any(a.info["content"] == f"recover tab {index}" for a in snapshot[0].annots())
+            with fitz.open(path) as original:
+                assert not any(a.info["content"].startswith("recover tab") for a in original[0].annots() or [])
+    # Shutdown retains unsaved snapshots; a new real sidecar can restore them.
+    with NativeClient(tmp / "workspace_rpc") as client:
+        entries = client.request("hello")["recovery"]
+        assert len(entries) == 2, entries
+        for index, path in enumerate(paths):
+            entry = next(entry for entry in entries if Path(entry["original"]) == path)
+            restored = client.execute(None, "recover", snapshot=entry["snapshot"])["value"]
+            assert restored["dirty"] and Path(restored["path"]) == path
+            annotations = client.request("inspect", doc=restored["id"], page=0)["annotations"]
+            assert any(a["content"] == f"recover tab {index}" for a in annotations)
+            if index == 0:
+                saved = client.execute(restored["id"], "save")["document"]
+                assert not saved["dirty"]
+                client.request("close", doc=restored["id"])
+                with fitz.open(path) as persisted:
+                    assert any(a.info["content"] == "recover tab 0" for a in persisted[0].annots())
+            else:
+                client.request("close", doc=restored["id"], discard=True)
+            assert not Path(entry["snapshot"]).exists()
+        assert client.request("hello")["recovery"] == []
+        assert client.request("state")["documents"] == []
+    print("[ok] multi-document dedup, all-tab autosave, restart recovery, save/discard cleanup")
+
+
+def test_search(client, tmp):
+    source = tmp / "search.pdf"
+    with fitz.open() as doc:
+        doc.new_page().insert_text((72, 100), "Sorot sorot SOROT sorotan")
+        doc.new_page().insert_text((72, 100), "sorot")
+        doc.save(source)
+    ident = client.request("open", path=str(source))["id"]
+    assert len(client.request("search", doc=ident, query="sorot")) == 5
+    whole = client.request("search", doc=ident, query="sorot", whole_word=True)
+    assert [hit["page"] for hit in whole] == [0, 0, 0, 1], whole
+    assert all(hit["snippet"] and len(hit["rect"]) == 4 for hit in whole)
+    assert len(client.request("search", doc=ident, query="sorot", whole_word=True, match_case=True)) == 2
+    assert len(client.request("search", doc=ident, query="SOROT", whole_word=True, match_case=True)) == 1
+    assert client.request("search", doc=ident, query="Sorotan", match_case=True) == []
+    print("[ok] case-sensitive and whole-word search preserve page/context results")
+
+
+def test_paragraph_styles(client, tmp):
+    source = tmp / "mixed.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 120), "Teks biasa dengan ", fontsize=12, fontname="tiro")
+        page.insert_text((170, 120), "kata miring", fontsize=12, fontname="tiit")
+        page.insert_text((232, 120), " di tengah.", fontsize=12, fontname="tiro")
+        doc.save(source)
+    ident = client.request("open", path=str(source))["id"]
+    info = client.request("text_at", doc=ident, page=0, point=[120, 116])
+    assert info and any(run[2] for run in info["rich_runs"]), info
+    assert any(not run[2] for run in info["rich_runs"]), info
+    args = {key: info[key] for key in (
+        "rect", "font", "color", "bg", "bold", "italic", "baseline", "single",
+        "font_name", "line_gap", "indent", "align", "style_fonts") if key in info}
+    args.update(page=0, fontsize=info["size"], new_text="Teks tebal dan miring",
+                rich_runs=[["Teks ", False, False], ["tebal", True, False],
+                           [" dan ", False, False], ["miring", False, True]])
+    client.execute(ident, "replace_text", **args)
+    output = tmp / "styled.pdf"
+    client.execute(ident, "save_as", out_path=str(output))
+    with fitz.open(output) as doc:
+        spans = [span for block in doc[0].get_text("dict")["blocks"]
+                 for line in block.get("lines", []) for span in line["spans"]]
+        assert "Teks tebal dan miring" in " ".join(doc[0].get_text().split())
+        assert any("tebal" in s["text"] and (s["flags"] & 16) for s in spans), spans
+        assert any("miring" in s["text"] and (s["flags"] & 2) for s in spans), spans
+    print("[ok] serialized paragraph styles survive RPC edit and PDF save")
+
+
+def test_forms_images_crop(client, tmp, images):
+    source = tmp / "forms_images.pdf"
+    build(str(source))
+    ident = client.request("open", path=str(source))["id"]
+    client.execute(ident, "insert_image", page=0, rect=[340, 480, 460, 580], image_path=str(images[0]))
+    embedded = client.request("inspect", doc=ident, page=0)["images"]
+    assert len(embedded) == 1, embedded
+    extracted = tmp / "extracted.png"
+    client.execute(ident, "extract_page_image", xref=embedded[0]["xref"], out_path=str(extracted))
+    assert fitz.Pixmap(str(extracted)).samples == fitz.Pixmap(str(images[0])).samples
+    client.execute(ident, "replace_page_image", page=0, xref=embedded[0]["xref"], image_path=str(images[1]))
+    replaced = client.request("inspect", doc=ident, page=0)["images"]
+    assert len(replaced) == 1 and (replaced[0]["width"], replaced[0]["height"]) == (180, 80), replaced
+    client.execute(ident, "delete_page_image", page=0, xref=replaced[0]["xref"])
+    assert client.request("inspect", doc=ident, page=0)["images"] == []
+    fields = [
+        ("text", "email_user", [60, 620, 220, 646], {"default": "a@b.com"}),
+        ("checkbox", "approved", [240, 620, 260, 640], {}),
+        ("combobox", "jurusan", [280, 620, 430, 646], {"options": ["SIIO", "ABO", "TIO"]}),
+    ]
+    for kind, name, rect, extra in fields:
+        assert client.execute(ident, "add_form_field", page=0, rect=rect, kind=kind, name=name, **extra)["value"] == name
+    client.execute(ident, "set_widget", page=0, field_name="nama", value="Glend")
+    client.execute(ident, "set_widget", page=0, field_name="approved", value="Yes")
+    client.execute(ident, "set_widget", page=0, field_name="jurusan", value="ABO")
+    original = client.request("state")["documents"]
+    size = next(doc for doc in original if doc["id"] == ident)["pages"][1]
+    auto = client.execute(ident, "auto_crop_pages", pages=[1], margin=10)["document"]["pages"][1]
+    assert auto["width"] < size["width"] and auto["height"] < size["height"], (size, auto)
+    client.execute(ident, "reset_crop", pages=[1])
+    cropped = client.execute(ident, "crop_pages", pages=[1], left=20, right=20, top=20, bottom=20)["document"]["pages"][1]
+    assert abs(cropped["width"] - (size["width"] - 40)) < 1
+    reset = client.execute(ident, "reset_crop", pages=[1])["document"]["pages"][1]
+    assert reset == size
+    output = tmp / "forms_saved.pdf"
+    client.execute(ident, "save_as", out_path=str(output))
+    with fitz.open(output) as doc:
+        widgets = {widget.field_name: widget for widget in doc[0].widgets()}
+        assert widgets["nama"].field_value == "Glend"
+        assert widgets["email_user"].field_value == "a@b.com"
+        assert widgets["approved"].field_value not in ("Off", "", False)
+        assert widgets["jurusan"].field_value == "ABO"
+        assert widgets["jurusan"].choice_values == ["SIIO", "ABO", "TIO"]
+        assert not any(info["width"] > 1 or info["height"] > 1 for info in doc[0].get_image_info())
+    print("[ok] image extract/replace/delete, persisted form values/options, auto/manual/reset crop")
+
+
+def test_document_capabilities(client, tmp):
+    source = tmp / "document_capabilities.pdf"
+    with fitz.open() as doc:
+        doc.new_page()
+        doc.new_page()
+        layer = doc.add_ocg("Watermark Layer", on=True)
+        page = doc[0]
+        page.insert_text((72, 100), "Layer content", fontsize=24, oc=layer)
+        page.insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(60, 130, 200, 160), "page": 1})
+        page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(220, 130, 380, 160),
+                          "uri": "https://example.com"})
+        doc.embfile_add("notes.txt", b"private attachment")
+        doc.set_metadata({"title": "Original title", "author": "Original author"})
+        doc.save(source)
+    ident = client.request("open", path=str(source))["id"]
+    inspected = client.request("inspect", doc=ident, page=0)
+    assert any(link.get("page") == 1 for link in inspected["links"]), inspected["links"]
+    assert any(link.get("uri") == "https://example.com" for link in inspected["links"])
+    assert inspected["layers"][0]["name"] == "Watermark Layer"
+    rendered_on = client.request("render", doc=ident, page=0, zoom=0.5)
+    visible = Path(rendered_on["path"]).read_bytes()
+    client.execute(ident, "set_layer_visible", xref=inspected["layers"][0]["xref"], on=False)
+    assert not client.request("inspect", doc=ident, page=0)["layers"][0]["on"]
+    rendered_off = client.request("render", doc=ident, page=0, zoom=0.5)
+    assert Path(rendered_off["path"]).read_bytes() != visible, "Layer visibility did not affect the rendered page"
+    client.execute(ident, "set_layer_visible", xref=inspected["layers"][0]["xref"], on=True)
+    client.execute(ident, "set_metadata", title="Reviewed title", author="Reviewer")
+    outline = [{"level": 1, "title": "Start", "page": 0},
+               {"level": 2, "title": "Details", "page": 1}]
+    client.execute(ident, "set_outline", entries=outline)
+    client.execute(ident, "add_shape", page=0, rect=[300, 200, 400, 250], kind="circle")
+    assert any(a["kind"] == "ellipse" for a in client.request("inspect", doc=ident, page=0)["annotations"])
+    # Removing attachments must not silently erase requested metadata or links.
+    client.execute(ident, "sanitize", metadata=False, javascript=True, embedded=True,
+                   hidden=False, attachments=True)
+    assert client.request("inspect", doc=ident, page=0)["attachments"] == []
+    encrypted = tmp / "encrypted.pdf"
+    client.execute(ident, "protect", out_path=str(encrypted), user_pw="secret123",
+                   owner_pw="owner123", allow_print=True, allow_copy=True, allow_modify=True)
+    protected = client.request("open", path=str(encrypted), password="secret123")
+    assert protected["encrypted"]
+    client.execute(protected["id"], "add_note", page=0, point=[100, 200], text="encrypted note")
+    client.execute(protected["id"], "save")
+    with fitz.open(encrypted) as doc:
+        assert doc.needs_pass and doc.authenticate("secret123")
+        assert doc.metadata["title"] == "Reviewed title" and doc.metadata["author"] == "Reviewer"
+        assert doc.get_toc() == [[1, "Start", 1], [2, "Details", 2]]
+        assert doc.embfile_count() == 0
+        page = doc[0]
+        assert any(a.info["content"] == "encrypted note" for a in page.annots())
+        assert any(a.type[0] == fitz.PDF_ANNOT_CIRCLE for a in page.annots())
+        assert any(link.get("uri") == "https://example.com" for link in page.get_links())
+    print("[ok] inspector links/layers, visible layer toggle, metadata/outline/sanitize and encrypted save")
+
+
+def test_signatures_exports(client, tmp, images):
+    converted = tmp / "from_images.pdf"
+    client.execute(None, "create_pdf_from_images", image_paths=[str(p) for p in images], out_path=str(converted))
+    with fitz.open(converted) as doc:
+        assert doc.page_count == 2
+        assert [(page.get_image_info()[0]["width"], page.get_image_info()[0]["height"])
+                for page in doc] == [(160, 60), (180, 80)]
+    saved_sig = client.execute(None, "save_signature", image_path=str(images[0]), name="Paraf Resmi")["value"]
+    library_path = saved_sig["path"]
+    assert Path(library_path).is_file()
+    assert any(entry["path"] == library_path for entry in client.request("hello")["signatures"])
+    source = tmp / "export_source.pdf"
+    build(str(source))
+    ident = client.request("open", path=str(source))["id"]
+    client.execute(ident, "insert_image", page=0, rect=[360, 500, 480, 600], image_path=library_path)
+    client.execute(None, "delete_signature", path=library_path)
+    assert not Path(library_path).exists() and client.request("hello")["signatures"] == []
+    text = tmp / "export.txt"
+    word = tmp / "export.docx"
+    assert client.execute(ident, "export_text", out_path=str(text))["value"] == 3
+    assert "PDF Studio" in text.read_text(encoding="utf-8")
+    assert client.execute(ident, "export_docx", out_path=str(word))["value"] == 3
+    with zipfile.ZipFile(word) as archive:
+        assert any(name.startswith("word/media/image") for name in archive.namelist())
+        assert "PDF Studio" in "".join(ET.fromstring(archive.read("word/document.xml")).itertext())
+    pfx = tmp / "cert.pfx"
+    client.execute(None, "make_self_signed_pfx", out_path=str(pfx), name="PDF Studio Test", password="secret123")
+    for index, rect in enumerate(([60, 620, 220, 680], [260, 620, 420, 680]), 1):
+        signed = tmp / f"signed{index}.pdf"
+        client.execute(ident, "digital_sign", out_path=str(signed), page=0, rect=rect,
+                       pfx_path=str(pfx), passphrase="secret123", reason=f"Approval {index}", location="Test")
+        opened = client.request("open", path=str(signed))
+        assert opened["has_signatures"], opened
+        ident = opened["id"]
+    verified = client.execute(ident, "verify_signatures")["value"]
+    assert {entry["field_name"] for entry in verified} == {"Signature1", "Signature2"}, verified
+    assert all(entry["intact"] and entry["valid"] for entry in verified), verified
+    print("[ok] image import, signature library stamping, DOCX/text export, two intact digital signatures")
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="pdfstd_")
-    pdf1 = os.path.join(tmp, "doc1.pdf")
-    pdf2 = os.path.join(tmp, "doc2.pdf")
-    build(pdf1)
-    build(pdf2)
-
-    # 1. Temp directory cleanup + atomic save in target directory
-    d = PdfDoc()
-    tdir = d.tmpdir
-    assert os.path.isdir(tdir)
-    d.open(pdf1)
-    d.add_note(0, (120, 120), "atomic save check")
-    d.save_as(pdf1)
-    d.cleanup()
-    assert not os.path.exists(tdir), "PdfDoc.cleanup() must remove owned tmpdir"
-    print("[ok] atomic save + tmpdir cleanup")
-
-    # 2. Multi-signature (Signature1 + Signature2) + verify_signatures()
-    pfx = os.path.join(tmp, "cert.pfx")
-    make_self_signed_pfx(pfx, "Glend Tester", "secret123")
-    signed1 = os.path.join(tmp, "signed1.pdf")
-    signed2 = os.path.join(tmp, "signed2.pdf")
-    d = PdfDoc()
-    d.open(pdf1)
-    d.digital_sign(signed1, 0, (60, 620, 220, 680), pfx, "secret123", "First sign", "Jakarta")
-    d.cleanup()
-
-    d = PdfDoc()
-    d.open(signed1)
-    d.digital_sign(signed2, 0, (260, 620, 420, 680), pfx, "secret123", "Second sign", "Bandung")
-    d.cleanup()
-
-    d = PdfDoc()
-    d.open(signed2)
-    sigs = d.verify_signatures()
-    assert len(sigs) == 2, f"expected 2 signatures, got {len(sigs)}"
-    assert {s["field_name"] for s in sigs} == {"Signature1", "Signature2"}
-    assert all(s["intact"] and s["valid"] for s in sigs), sigs
-    d.cleanup()
-    print("[ok] multi-signature (Signature1 & Signature2) + verify_signatures()")
-
-    # 3. Create PDF from images
-    img1 = os.path.join(tmp, "page1.png")
-    img2 = os.path.join(tmp, "page2.png")
-    for p, col in ((img1, "#ffffff"), (img2, "#eef2ff")):
-        qi = QImage(300, 400, QImage.Format_RGB888)
-        qi.fill(QColor(col))
-        assert qi.save(p, "PNG")
-    from_imgs = os.path.join(tmp, "from_imgs.pdf")
-    count = create_pdf_from_images([img1, img2], from_imgs)
-    assert count == 2 and os.path.exists(from_imgs)
-    with fitz.open(from_imgs) as fd:
-        assert fd.page_count == 2
-    print("[ok] create_pdf_from_images (2 pages)")
-
-    # 4. Persistent signature library
-    sig_img = QImage(160, 60, QImage.Format_ARGB32)
-    sig_img.fill(Qt.transparent)
-    saved_sig = sigstore.save_signature_image(sig_img, "Paraf Resmi")
-    assert os.path.exists(saved_sig)
-    entries = sigstore.list_signatures()
-    assert any(e["path"] == saved_sig for e in entries)
-    assert sigstore.delete_signature(saved_sig)
-    assert not os.path.exists(saved_sig)
-    print("[ok] persistent signature library save/list/delete")
-
-    # ---- Qt UI tests
-    app = QApplication([])
-    win = MainWindow()
-    win.resize(1400, 900)
-    win.show()
-    app.processEvents()
-
-    # 5. Multi-Tab workspace + Welcome Recent Files
-    win.open_file(pdf1)
-    win.open_file(pdf2)
-    app.processEvents()
-    assert len(win._tabs) == 2 and win.doc_tabs.count() == 2
-    win.go_page(2)
-    assert win.pno == 2
-    # Re-opening pdf1 activates tab 0 instead of duplicating
-    win.open_file(pdf1)
-    app.processEvents()
-    assert len(win._tabs) == 2 and win._active_tab == 0 and win.pno == 0
-    # Switch back to tab 1 -> page 2 preserved
-    win._activate_tab(1)
-    app.processEvents()
-    assert win.pno == 2
-    # Close both tabs -> returns to Welcome screen with recent list
-    assert win.close_tab(1)
-    assert len(win._tabs) == 1
-    assert win.close_tab(0)
-    assert len(win._tabs) == 0
-    assert win.scroll.widget() is win.welcome
-    assert win.welcome.recent_list.count() >= 2
-    print("[ok] multi-tab open/switch/dedup/close + welcome recent list")
-
-    # 6. Signature verification banner & dialog
-    win.open_file(signed2)
-    app.processEvents()
-    assert win.sig_banner.isVisible(), "signature banner must appear for signed PDF"
-    vdlg = SignatureVerifyDialog(win, win._tabs[win._active_tab].sig_entries)
-    vdlg.close()
-    print("[ok] digital signature verification banner + dialog")
-
-    # 7. Layout modes (continuous / single / two_page) & color modes (normal / night / sepia)
-    win.set_layout_mode("single")
-    app.processEvents()
-    assert len(win.view._layout) == 1
-    win.set_layout_mode("two_page")
-    app.processEvents()
-    assert len(win.view._layout) == 3
-    # Pages 0 and 1 should sit on the same row (same y, different x)
-    b0, b1 = win.view._layout[0], win.view._layout[1]
-    assert abs(b0["y"] - b1["y"]) < 2.0 and b1["x"] > b0["x"], (b0, b1)
-    win.set_layout_mode("continuous")
-    app.processEvents()
-
-    normal_img = win.view.page_pixmap(0)
-    normal_px = normal_img.pixelColor(10, 10)
-    win.set_color_mode("night")
-    app.processEvents()
-    night_img = win.view.page_pixmap(0)
-    night_px = night_img.pixelColor(10, 10)
-    assert abs(normal_px.red() - night_px.red()) > 100, (normal_px, night_px)
-    win.set_color_mode("sepia")
-    app.processEvents()
-    sepia_img = win.view.page_pixmap(0)
-    assert sepia_img is not None
-    win.set_color_mode("normal")
-    print("[ok] layout modes (single/two_page/continuous) + color modes (night/sepia)")
-
-    # 8. Clickable hyperlinks (internal jump + external URI)
-    link_pdf = os.path.join(tmp, "links.pdf")
-    build(link_pdf)
-    with fitz.open(link_pdf) as ld:
-        ld[0].insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(60, 60, 200, 90), "page": 2})
-        ld[0].insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(220, 60, 380, 90), "uri": "https://example.com"})
-        ld.save(link_pdf + ".tmp")
-    os.replace(link_pdf + ".tmp", link_pdf)
-
-    win.open_file(link_pdf)
-    win.fit_page()
-    app.processEvents()
-    v = win.view
-    # Test internal link click -> jumps to page 2
-    box0 = v._page_box(0)
-    p_goto = QPoint(int(box0["x"] + 110 * v.zoom), int(box0["y"] + 75 * v.zoom))
-    QTest.mouseClick(v, Qt.LeftButton, Qt.NoModifier, p_goto)
-    app.processEvents()
-    assert win.pno == 2, f"expected jump to page 2, got {win.pno}"
-    # Test external link detection
-    ext_lk = v._link_at((280, 75), 0)
-    assert ext_lk is not None and ext_lk.get("uri") == "https://example.com"
-    print("[ok] clickable hyperlinks (internal jump + external URI)")
-
-    # 9. Light theme icon re-tinting & viewer sync
-    win.set_theme("light")
-    assert theme.current_ink() == theme.LIGHT_INK
-    assert win.view._theme_name == "light"
-    win.set_theme("dark")
-    assert theme.current_ink() == theme.INK
-    assert win.view._theme_name == "dark"
-    print("[ok] light/dark theme icon & canvas sync")
-
-    # 10. External file watcher reload banner
-    win._on_external_file_changed(link_pdf)
-    assert win.reload_banner.isVisible()
-    win._dismiss_reload_banner()
-    assert not win.reload_banner.isVisible()
-    print("[ok] external file watcher banner")
-
-    # 11. Single-instance IPC opens file in new tab (real cross-process named pipe)
-    import subprocess
-    import time
-    srv_name = f"PDFStudio_TestIPC_{os.getpid()}"
-    srv = app_mod._start_ipc_server(win, srv_name)
-    assert srv is not None
-    child_code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "from PySide6.QtCore import QCoreApplication; "
-        "import app as m; "
-        "a = QCoreApplication([]); "
-        "ok = m._send_to_running_instance([sys.argv[2]], sys.argv[3]); "
-        "sys.exit(0 if ok else 1)"
-    )
-    proc = subprocess.Popen(
-        [sys.executable, "-c", child_code,
-         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-         from_imgs, srv_name])
-    deadline = time.time() + 10.0
-    while proc.poll() is None and time.time() < deadline:
-        app.processEvents()
-        time.sleep(0.02)
-    assert proc.wait(timeout=5) == 0, "IPC child process failed"
-    for _ in range(25):
-        app.processEvents()
-        time.sleep(0.01)
-    assert any(tb.doc.path and os.path.abspath(tb.doc.path) == os.path.abspath(from_imgs)
-               for tb in win._tabs), "IPC did not open file in tab"
-    srv.close()
-    print("[ok] single-instance IPC opens file in running window (cross-process)")
-
-    # 12. Background QThread worker runs off GUI thread
-    gui_tid = app.thread()
-    worker_tid = {}
-
-    def bg_job(worker):
-        worker_tid["tid"] = QThread.currentThread()
-        worker.report(1, 2, "Langkah 1")
-        worker.report(2, 2, "Selesai")
-        return 42
-
-    ok, val = run_in_background(win, "Tes Worker", "Mulai…", bg_job, maximum=2)
-    assert ok and val == 42
-    assert worker_tid["tid"] is not gui_tid, "worker must run off the GUI thread"
-    print("[ok] background QThread worker + progress")
-
-    # 13. SignatureDialog with saved signature library
-    sdlg = SignatureDialog(win)
-    sdlg.close()
-
-    # 14. Regression: ellipse annot, encrypted save+info, sanitize(attachments=True), unicode replace
-    reg_pdf = os.path.join(tmp, "reg.pdf")
-    reg_enc = os.path.join(tmp, "reg_enc.pdf")
-    build(reg_pdf)
-    rd = PdfDoc()
-    rd.open(reg_pdf)
-    rd.add_shape(0, (300, 200, 400, 250), "ellipse", (0.2, 0.5, 0.8), 2.0)
-    assert any(a["kind"] == "ellipse" for a in rd.annotations(0))
-    rd.sanitize(metadata=True, javascript=True, embedded=True, hidden=True, attachments=True)
-    rd.protect(reg_enc, "pw123", "pw123", allow_print=True, allow_copy=True, allow_modify=True)
-    rd.cleanup()
-
-    rd = PdfDoc()
-    rd.open(reg_enc, "pw123")
-    assert rd.info()["encrypted"] is True
-    rd.add_note(0, (100, 100), "encrypted note")
-    rd.save_as(reg_enc)
-    rd.cleanup()
-    rd = PdfDoc()
-    rd.open(reg_enc, "pw123")
-    assert rd.info()["encrypted"] is True
-    assert any("encrypted note" in (a.get("content") or "") for a in rd.annotations(0))
-    rd.cleanup()
-    print("[ok] regressions: ellipse annot, AES-256 save+info, sanitize(attachments=True)")
-
-    # 15. Feature 1: Export to Word (.docx) & Plain Text (.txt)
-    import zipfile
-    import xml.etree.ElementTree as ET
-    exp_pdf = os.path.join(tmp, "export_src.pdf")
-    build(exp_pdf)
-    ed = PdfDoc()
-    ed.open(exp_pdf)
-    ed.insert_image(0, (360, 500, 480, 600), img1)
-    out_txt = os.path.join(tmp, "out.txt")
-    out_docx = os.path.join(tmp, "out.docx")
-    assert export_text(ed, out_txt) == 3
-    assert "PDF Studio" in open(out_txt, encoding="utf-8").read()
-    assert export_docx(ed, out_docx) == 3
-    with zipfile.ZipFile(out_docx, "r") as zf:
-        names = set(zf.namelist())
-        assert "word/document.xml" in names
-        assert any(n.startswith("word/media/image") for n in names), names
-        xml_bytes = zf.read("word/document.xml")
-        root = ET.fromstring(xml_bytes)
-        all_t = "".join(root.itertext())
-        assert "PDF Studio" in all_t
-    ed.cleanup()
-    print("[ok] export to Word (.docx with embedded image) & Text (.txt)")
-
-    # 16. Feature 2: Search results sidebar + Case-Sensitive + Whole-Word
-    win.open_file(pdf1)
-    app.processEvents()
-    win.search_case_btn.setChecked(True)
-    win.search_word_btn.setChecked(True)
-    win.search_edit.setText("Sorot")
-    win.run_search()
-    assert win.search_list.count() >= 1
-    win.search_edit.setText("SOROT")
-    win.run_search()
-    assert win.search_list.count() == 0, "Case-sensitive search must not match SOROT"
-    win.search_case_btn.setChecked(False)
-    win.search_word_btn.setChecked(False)
-    win.search_edit.setText("halaman")
-    win.run_search()
-    assert win.search_list.count() >= 2
-    win._on_search_item_clicked(win.search_list.item(win.search_list.count() - 1))
-    print("[ok] search sidebar + case-sensitive (Aa) + whole-word (Kata)")
-
-    # 17. Feature 3: Crop margins (auto-crop, manual crop, reset crop) + CropDialog
-    cdlg = CropDialog(win, win.doc.page_count, win.pno)
-    assert cdlg.values()["mode"] == "auto"
-    cdlg.close()
-    w_orig, h_orig = win.doc.page_size(0)
-    assert win.doc.auto_crop_pages([0], margin=10.0) == 1
-    w_auto, h_auto = win.doc.page_size(0)
-    assert w_auto < w_orig and h_auto < h_orig, ((w_orig, h_orig), (w_auto, h_auto))
-    assert win.doc.reset_crop([0]) == 1
-    assert abs(win.doc.page_size(0)[0] - w_orig) < 1.0
-    assert win.doc.crop_pages([0], top=20, bottom=20, left=20, right=20) == 1
-    assert abs(win.doc.page_size(0)[0] - (w_orig - 40)) < 1.0
-    win.doc.reset_crop([0])
-    print("[ok] page crop (auto-crop / manual / reset) + CropDialog")
-
-    # 18. Feature 4: Mixed Bold/Italic preservation during inline edit + Ctrl+B/Ctrl+I
-    mix_pdf = os.path.join(tmp, "mixed.pdf")
-    md = fitz.open()
-    mp = md.new_page(width=595, height=842)
-    mp.insert_text((72, 120), "Teks biasa dengan ", fontsize=12, fontname="tiro")
-    mp.insert_text((170, 120), "kata miring", fontsize=12, fontname="tiit")
-    mp.insert_text((232, 120), " di tengah.", fontsize=12, fontname="tiro")
-    md.save(mix_pdf)
-    md.close()
-    m = PdfDoc()
-    m.open(mix_pdf)
-    info_m = m.text_at(0, (120, 116))
-    assert info_m is not None
-    runs = info_m.get("rich_runs") or []
-    assert any(it for _c, _b, it in runs) and any(not it for _c, _b, it in runs), runs
-    # Replace preserving mixed italic + adding bold word
-    new_runs = [("Teks ", False, False), ("tebal", True, False), (" dan ", False, False), ("miring", False, True)]
-    m.replace_text(
-        0, info_m["rect"], "Teks tebal dan miring", info_m["size"], info_m["font"],
-        info_m["color"], info_m["bg"], bold=info_m["bold"], italic=info_m["italic"],
-        baseline=info_m["baseline"], single=info_m["single"],
-        font_name=info_m["font_name"], line_gap=info_m["line_gap"],
-        rich_runs=new_runs, style_fonts=info_m.get("style_fonts"))
-    spans_after = [s for b in m.page(0).get_text("dict")["blocks"] for ln in b.get("lines", []) for s in ln.get("spans", [])]
-    has_bold = any(("bold" in (s.get("font") or "").lower() or (s.get("flags", 0) & 16)) and "tebal" in s.get("text", "") for s in spans_after)
-    has_italic = any(("italic" in (s.get("font") or "").lower() or "oblique" in (s.get("font") or "").lower() or (s.get("flags", 0) & 2)) and "miring" in s.get("text", "") for s in spans_after)
-    assert has_bold and has_italic, spans_after
-    m.cleanup()
-    print("[ok] mixed inline bold/italic preservation + rich_runs")
-
-    # 19. Feature 5: Manage embedded page images + Form Field Builder
-    img_pdf = os.path.join(tmp, "img_mgr.pdf")
-    build(img_pdf)
-    im = PdfDoc()
-    im.open(img_pdf)
-    im.insert_image(0, (340, 480, 460, 580), img1)
-    imgs = im.page_images(0)
-    assert len(imgs) == 1
-    ext_img = os.path.join(tmp, "extracted.png")
-    assert im.extract_page_image(imgs[0]["xref"], ext_img) and os.path.getsize(ext_img) > 100
-    assert im.replace_page_image(0, imgs[0]["xref"], img2)
-    pidlg = PageImagesDialog(win, im, 0, tmp)
-    assert pidlg.list.count() == 1
-    pidlg.close()
-    assert im.delete_page_image(0, imgs[0]["xref"])
-    assert len(im.page_images(0)) == 0
-
-    fdlg = AddFormFieldDialog(win)
-    assert fdlg.values()["kind"] == "text"
-    fdlg.close()
-    fn1 = im.add_form_field(0, (60, 620, 220, 646), "text", "email_user", default="a@b.com")
-    fn2 = im.add_form_field(0, (240, 620, 260, 640), "checkbox", "setuju_baru")
-    fn3 = im.add_form_field(0, (280, 620, 430, 646), "combobox", "jurusan", options=["SIIO", "ABO", "TIO"])
-    im.save_as(img_pdf)
-    im.cleanup()
-    im = PdfDoc()
-    im.open(img_pdf)
-    wmap = {w["name"]: w for w in im.widgets(0)}
-    assert fn1 in wmap and fn2 in wmap and fn3 in wmap, wmap.keys()
-    assert wmap[fn1]["value"] == "a@b.com"
-    assert im.set_widget(0, fn2, True)
-    im.cleanup()
-    print("[ok] embedded image manager (list/extract/replace/delete) + form field builder (text/checkbox/dropdown)")
-
-    # Close cleanly
-    for tab in win._tabs:
-        tab.dirty = False
-    win.dirty = False
-    win.close()
-    print("\nSEMUA TES DESKTOP STANDARDS LULUS")
+    with tempfile.TemporaryDirectory(prefix="pdfstudio_desktop_") as directory:
+        tmp = Path(directory)
+        test_workspace_recovery(tmp)
+        images = [tmp / "first.png", tmp / "second.png"]
+        make_image(images[0], 160, 60, (1, 0, 0))
+        make_image(images[1], 180, 80, (0, 0, 1))
+        with NativeClient(tmp / "features_rpc") as client:
+            test_search(client, tmp)
+            test_paragraph_styles(client, tmp)
+            test_forms_images_crop(client, tmp, images)
+            test_document_capabilities(client, tmp)
+            test_signatures_exports(client, tmp, images)
+    print("Desktop feature contracts passed")
 
 
 if __name__ == "__main__":

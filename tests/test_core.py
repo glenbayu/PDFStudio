@@ -14,6 +14,8 @@ from sample.make_demo import build
 
 def main():
     tmp = tempfile.mkdtemp(prefix="pdftest_")
+    os.environ["PDFSTUDIO_RECOVERY_DIR"] = os.path.join(tmp, "recovery")
+    os.environ["PDFSTUDIO_SIGNATURES_DIR"] = os.path.join(tmp, "signatures")
     demo = os.path.join(tmp, "demo.pdf")
     build(demo)
     src_size = os.path.getsize(demo)
@@ -53,11 +55,7 @@ def main():
     # image insert
     icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "assets", "app.png")
-    os.makedirs(os.path.dirname(icon), exist_ok=True)
-    from PySide6.QtGui import QGuiApplication
-    from ui import theme
-    app = QGuiApplication.instance() or QGuiApplication([])
-    theme.app_pixmap(256).save(icon, "PNG")
+    assert os.path.isfile(icon), icon
     assert doc.insert_image(0, (330, 160, 400, 230), icon)
     print("[ok] image insert")
 

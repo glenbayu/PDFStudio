@@ -1332,6 +1332,7 @@ class PdfDoc:
         page = self.doc[pno]
         try:
             page.delete_image(int(xref))
+            page.clean_contents()
             return True
         except Exception:
             return False
@@ -1340,6 +1341,9 @@ class PdfDoc:
         page = self.doc[pno]
         try:
             page.replace_image(int(xref), filename=image_path)
+            # replace_image leaves an unused duplicate resource; after reopening,
+            # digest-based xref lookup may otherwise select that instead of the drawn image.
+            page.clean_contents()
             return True
         except Exception:
             return False

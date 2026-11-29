@@ -39,7 +39,7 @@ foreach ($dir in @($desktop, (Join-Path $env:APPDATA 'Microsoft\Windows\Start Me
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\PDFStudio'
 New-Item -Path $key -Force | Out-Null
 Set-ItemProperty -Path $key -Name DisplayName -Value $AppName
-Set-ItemProperty -Path $key -Name DisplayVersion -Value '1.2'
+Set-ItemProperty -Path $key -Name DisplayVersion -Value '2.0'
 Set-ItemProperty -Path $key -Name Publisher -Value 'PDF Studio'
 Set-ItemProperty -Path $key -Name InstallLocation -Value $dest
 Set-ItemProperty -Path $key -Name DisplayIcon -Value "$exe,0"

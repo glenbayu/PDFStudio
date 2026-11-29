@@ -1,6 +1,6 @@
 # Komponen pihak ketiga
 
-PDF Studio dibangun dengan komponen open source berikut:
+PDF Studio menggunakan frontend Rust dan proses mesin dokumen Python. Komponen utamanya:
 
 | Komponen | Versi | Lisensi | Situs |
 |---|---|---|---|
@@ -10,6 +10,16 @@ PDF Studio dibangun dengan komponen open source berikut:
 | pyHanko | 0.38 | MIT | https://pyhanko.readthedocs.io |
 | cryptography | 50.x | Apache-2.0 / BSD-3-Clause | https://cryptography.io |
 | Tesseract OCR (opsional) | 5.x | Apache-2.0 | https://github.com/tesseract-ocr/tesseract |
+| egui / eframe | 0.37 | MIT / Apache-2.0 | https://github.com/emilk/egui |
+| Inter | berkas dari clone PDFCraft | OFL-1.1 | https://rsms.me/inter/ |
+| JetBrains Mono | berkas dari clone PDFCraft | OFL-1.1 | https://www.jetbrains.com/lp/mono/ |
+| Lucide Icons | berkas dari PDFCraft dan Lucide | ISC / MIT | https://lucide.dev/ |
+
+## Referensi frontend dan aset
+
+Tata letak serta pola interaksi frontend diadaptasi dari https://github.com/storytold/pdfcraft (MIT atau Apache-2.0), dengan identitas PDF Studio. Tidak ada logo atau aset merek ArtCraft yang disertakan. Teks lisensi referensi berada di `native/assets/licenses/`.
+
+Font Inter dan JetBrains Mono disalin dari `assets/fonts/` pada clone tersebut; teks OFL masing-masing disertakan di `native/assets/fonts/`. Ikon SVG berasal dari `assets/icons/` PDFCraft dan [repositori resmi Lucide](https://github.com/lucide-icons/lucide); copyright Lucide Contributors dan Cole Bemis serta teks ISC/MIT berada di `native/assets/icons/LICENSE-lucide.txt`. Aset ini mempertahankan lisensi asalnya.
 
 ## Catatan AGPL
 
@@ -22,4 +32,4 @@ tunduk pada AGPL-3.0. Konsekuensinya:
   berhak mendapatkan kode sumbernya.
 - Salinan lisensi lengkap ada di berkas `LICENSE`.
 
-Berkas sumber proyek ini disertakan di samping binary pada paket installer.
+Paket hasil `build.ps1` menyertakan arsip source aplikasi yang sesuai di samping executable.
