@@ -9,6 +9,7 @@ mod model;
 mod panels;
 mod preferences;
 mod reading;
+mod selection;
 mod signature;
 mod text;
 mod theme;
@@ -16,6 +17,7 @@ mod transfer;
 mod workspace;
 use links::allowed_external_uri;
 use text::restyle_text;
+use transfer::TransferState;
 
 use crate::bridge::Backend;
 use eframe::egui;
@@ -262,6 +264,9 @@ impl StudioApp {
         match serde_json::from_value::<DocumentInfo>(value) {
             Ok(info) => {
                 let id = info.id;
+                if let Some(editor) = self.edit_text.as_mut().filter(|e| e.doc == id) {
+                    editor.revision_changed(info.revision);
+                }
                 if let Some(path) = &info.path {
                     self.prefs.recent.retain(|p| p != path);
                     self.prefs.recent.insert(0, path.clone());
@@ -299,6 +304,28 @@ impl StudioApp {
                         if !self.wants_render(key, ctx) {
                             continue;
                         }
+                    }
+                    if let Some(
+                        Pending::TextApply { doc, serial } | Pending::TextPreview { doc, serial },
+                    ) = pending.as_ref()
+                    {
+                        if let Some(editor) = self
+                            .edit_text
+                            .as_mut()
+                            .filter(|e| e.doc == *doc && e.serial == *serial)
+                        {
+                            editor.applying = false;
+                            editor.preview_pending = false;
+                            editor.error = Some(error.message.clone());
+                            self.status = format!("Text draft retained: {}", error.message);
+                        }
+                        if error.code == "backend_exited" {
+                            self.ready = false;
+                            self.pending.clear();
+                            self.rendering.clear();
+                            self.backend = None;
+                        }
+                        continue;
                     }
                     let protected_path = match pending.as_ref() {
                         Some(Pending::Open(path)) => Some((path.clone(), false, None, false)),
@@ -563,29 +590,49 @@ impl StudioApp {
                 if let Some(view) = self
                     .docs
                     .iter_mut()
-                    .find(|d| d.info.id == id && d.info.revision == revision)
+                    .find(|d| d.info.id == id && d.info.revision == revision && d.page == page)
                 {
                     view.inspect = value;
                     view.inspect_page = Some(page);
                 }
             }
             Pending::Search(id) => {
+                let may_navigate = self.guard_text_editor();
                 if let Some(view) = self.docs.iter_mut().find(|d| d.info.id == id) {
                     view.search = value.as_array().cloned().unwrap_or_default();
                     view.search_index = 0;
-                    if let Some(first) = view.search.first() {
-                        view.page = first["page"].as_u64().unwrap_or(0) as usize;
-                        view.jump = true;
+                    if may_navigate {
+                        if let Some(first) = view.search.first() {
+                            view.page = first["page"].as_u64().unwrap_or(0) as usize;
+                            view.selection = None;
+                            view.annotation = None;
+                            view.jump = true;
+                        }
                     }
                 }
             }
-            Pending::TextAt(id, page) => {
+            Pending::TextAt(id, page, revision) => {
                 if !value.is_null()
+                    && value["revision"].as_u64() == Some(revision)
                     && self.active == Some(id)
-                    && self.current().is_some_and(|d| d.page == page)
+                    && self
+                        .current()
+                        .is_some_and(|d| d.page == page && d.info.revision == revision)
                     && matches!(self.tool, Tool::Select | Tool::EditText)
+                    && !self.closing
+                    && self.confirmation.is_none()
+                    && !self.pending.values().any(|p| {
+                        matches!(p, Pending::Close(doc) if *doc == id)
+                            || matches!(p, Pending::Shutdown)
+                    })
                 {
-                    self.commit_text_editor();
+                    if !self.guard_text_editor() {
+                        return;
+                    }
+                    if let Some(view) = self.current_mut() {
+                        view.selection = None;
+                        view.annotation = None;
+                    }
                     let zoom = self
                         .docs
                         .iter()
@@ -597,17 +644,56 @@ impl StudioApp {
                         value,
                         zoom,
                         self.frame_number,
+                        ctx.clone(),
                     ));
                 } else {
                     self.status =
                         "No editable text at this point. Use Add text to insert text.".into();
                 }
             }
+            Pending::TextPreview { doc, serial } => {
+                if let Some(editor) = self
+                    .edit_text
+                    .as_mut()
+                    .filter(|e| e.doc == doc && e.serial == serial)
+                {
+                    editor.preview_pending = false;
+                    if self
+                        .docs
+                        .iter()
+                        .find(|d| d.info.id == doc)
+                        .map(|d| d.info.revision)
+                        != editor.info["revision"].as_u64()
+                    {
+                        return;
+                    }
+                    if let Some(path) = value["path"].as_str() {
+                        editor.set_preview(path.into());
+                        self.status =
+                            "Isolated PDF preview ready. Review it, then Apply or Cancel.".into();
+                    } else {
+                        editor.error =
+                            Some("PDF preview returned no image; the draft is retained.".into());
+                    }
+                }
+            }
+            Pending::TextApply { doc, serial } => {
+                if self
+                    .edit_text
+                    .as_ref()
+                    .is_some_and(|e| e.doc == doc && e.serial == serial)
+                {
+                    self.edit_text = None;
+                }
+                if value["document"].is_object() {
+                    self.update_document(value["document"].clone(), false);
+                }
+                self.status = "Text applied. Undo restores the previous PDF text.".into();
+            }
             Pending::Execute {
                 operation,
                 doc,
                 close_after,
-                paste_index,
             } => {
                 if value["document"].is_object() {
                     self.update_document(value["document"].clone(), doc.is_none());
@@ -617,14 +703,11 @@ impl StudioApp {
                 match operation.as_str() {
                     "scan_transfer" => self.accept_scan(output),
                     "plan_template_fill" => {
-                        self.transfer.placements = output.as_array().cloned().unwrap_or_default();
-                        self.transfer.preview_doc = doc;
-                        self.inspector = Some("Transfer".into());
+                        if let Some(doc) = doc {
+                            self.accept_plan(output, doc);
+                        }
                     }
-                    "apply_placements" => {
-                        self.transfer.placements.clear();
-                        self.transfer.preview_doc = None;
-                    }
+                    "apply_placements" => self.accept_applied(output),
                     "save_signature" | "delete_signature" => {
                         self.signature_pad = None;
                         if let Some(signatures) = output["signatures"].as_array() {
@@ -642,7 +725,12 @@ impl StudioApp {
                         }
                     }
                 }
-                if !partial_failures {
+                if !partial_failures
+                    && !matches!(
+                        operation.as_str(),
+                        "scan_transfer" | "plan_template_fill" | "apply_placements"
+                    )
+                {
                     self.status = format!(
                         "Completed: {}",
                         self.catalog
@@ -650,22 +738,6 @@ impl StudioApp {
                             .find(|s| s.id == operation)
                             .map_or(operation.as_str(), |s| s.label.as_str())
                     );
-                }
-                if let Some(index) = paste_index {
-                    if self.transfer.auto_next
-                        && self.transfer.selected == index
-                        && !self.transfer.items.is_empty()
-                    {
-                        let (next, more) =
-                            workspace::paste_success(index, self.transfer.items.len());
-                        self.transfer.selected = next;
-                        if !more {
-                            if self.tool == Tool::Paste {
-                                self.tool = Tool::Select;
-                            }
-                            self.status = "All transfer values pasted".into();
-                        }
-                    }
                 }
                 if close_after {
                     if let Some(id) = doc {
@@ -716,8 +788,8 @@ impl StudioApp {
         }
     }
     fn execute(&mut self, operation: &str, mut args: Value, doc: Option<u64>, close_after: bool) {
-        if operation != "replace_text" {
-            self.commit_text_editor();
+        if !self.guard_text_editor() {
+            return;
         }
         if operation == "reload" {
             if let Some(doc) = doc {
@@ -758,8 +830,6 @@ impl StudioApp {
             }
             return;
         }
-        let paste_index =
-            (operation == "add_text" && self.tool == Tool::Paste).then_some(self.transfer.selected);
         self.request(
             "execute",
             json!({"doc":doc,"operation":operation,"args":args}),
@@ -767,12 +837,33 @@ impl StudioApp {
                 operation: operation.into(),
                 doc,
                 close_after,
-                paste_index,
+            },
+        );
+    }
+    pub(super) fn execute_at_revision(
+        &mut self,
+        operation: &str,
+        args: Value,
+        doc: u64,
+        revision: u64,
+    ) {
+        if !self.guard_text_editor() {
+            return;
+        }
+        self.request(
+            "execute",
+            json!({"doc":doc,"operation":operation,"args":args,"expected_revision":revision}),
+            Pending::Execute {
+                operation: operation.into(),
+                doc: Some(doc),
+                close_after: false,
             },
         );
     }
     fn launch(&mut self, operation: &str) {
-        self.commit_text_editor();
+        if !self.guard_text_editor() {
+            return;
+        }
         if self.native_command(operation) {
             return;
         }
@@ -851,6 +942,9 @@ impl StudioApp {
         }
     }
     fn save_document(&mut self, id: u64, close_after: bool) {
+        if !self.guard_text_editor() {
+            return;
+        }
         let Some(doc) = self.docs.iter().find(|d| d.info.id == id) else {
             return;
         };
@@ -876,7 +970,9 @@ impl StudioApp {
         }
     }
     fn close_document(&mut self, id: u64, discard: bool) {
-        self.commit_text_editor();
+        if !self.guard_text_editor() {
+            return;
+        }
         if !discard && self.document_unsaved(id) {
             self.confirmation = Some(Confirmation::Close(id));
         } else {
@@ -888,7 +984,10 @@ impl StudioApp {
         }
     }
     fn ask_exit(&mut self, ctx: &egui::Context) {
-        self.commit_text_editor();
+        if !self.guard_text_editor() {
+            self.closing = false;
+            return;
+        }
         if self.docs.iter().any(|d| self.document_unsaved(d.info.id)) {
             self.confirmation = Some(Confirmation::Exit);
         } else {
@@ -896,6 +995,10 @@ impl StudioApp {
         }
     }
     fn finish_exit(&mut self, _ctx: &egui::Context) {
+        if !self.guard_text_editor() {
+            self.closing = false;
+            return;
+        }
         if !self
             .pending
             .values()
@@ -909,11 +1012,14 @@ impl StudioApp {
         }
     }
     fn navigate(&mut self, page: usize) {
-        self.commit_text_editor();
+        if !self.guard_text_editor() {
+            return;
+        }
         if let Some(view) = self.current_mut() {
             view.page = page.min(view.info.pages.len().saturating_sub(1));
             view.jump = true;
             view.annotation = None;
+            view.selection = None;
         }
     }
     fn search(&mut self) {

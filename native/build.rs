@@ -9,8 +9,8 @@ fn main() {
                 "FileDescription",
                 "PDF Studio — Rust frontend and Python PDF engine",
             )
-            .set("ProductVersion", "2.0.0")
-            .set("FileVersion", "2.0.0")
+            .set("ProductVersion", "2.0.1")
+            .set("FileVersion", "2.0.1")
             .set("LegalCopyright", "PDF Studio contributors");
         if let Err(error) = resource.compile() {
             eprintln!("Cannot compile Windows executable resources: {error}");

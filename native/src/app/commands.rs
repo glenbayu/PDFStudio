@@ -4,7 +4,6 @@ use egui::Key;
 #[derive(Clone, Copy)]
 enum Mod {
     None,
-    Shift,
     Command,
     ShiftCommand,
 }
@@ -33,6 +32,16 @@ macro_rules! command {
     };
 }
 pub(super) static COMMANDS: &[NativeCommand] = &[
+    command!(
+        "ui.transfer",
+        "Transfer text",
+        "Transfer",
+        true,
+        &[],
+        None,
+        "",
+        false
+    ),
     command!(
         "ui.edit_pdf",
         "Edit a PDF",
@@ -362,8 +371,8 @@ static EDITOR_COMMANDS: &[NativeCommand] = &[
         "Inline editor",
         true,
         &[Key::Enter],
-        None,
-        "Enter",
+        Command,
+        "Ctrl+Enter",
         true
     ),
     command!(
@@ -372,8 +381,8 @@ static EDITOR_COMMANDS: &[NativeCommand] = &[
         "Inline editor",
         true,
         &[Key::Enter],
-        Shift,
-        "Shift+Enter",
+        None,
+        "Enter",
         true
     ),
     command!(
@@ -410,10 +419,31 @@ static EDITOR_COMMANDS: &[NativeCommand] = &[
 fn modifiers(value: Mod) -> egui::Modifiers {
     match value {
         Mod::None => egui::Modifiers::NONE,
-        Mod::Shift => egui::Modifiers::SHIFT,
         Mod::Command => egui::Modifiers::COMMAND,
         Mod::ShiftCommand => egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
     }
+}
+pub(super) fn exact_modifiers(actual: egui::Modifiers, expected: egui::Modifiers) -> bool {
+    let ctrl = expected.ctrl || (expected.command && !cfg!(target_os = "macos"));
+    let mac_cmd = expected.mac_cmd || (expected.command && cfg!(target_os = "macos"));
+    actual.shift == expected.shift
+        && actual.alt == expected.alt
+        && actual.ctrl == ctrl
+        && actual.mac_cmd == mac_cmd
+        && actual.command == expected.command
+}
+pub(super) fn consume_exact(ctx: &egui::Context, modifiers: egui::Modifiers, key: Key) -> bool {
+    ctx.input_mut(|input| {
+        let mut consumed = false;
+        input.events.retain(|event| {
+            let matches = matches!(event, egui::Event::Key {
+                key: event_key, pressed: true, modifiers: actual, ..
+            } if *event_key == key && exact_modifiers(*actual, modifiers));
+            consumed |= matches;
+            !matches
+        });
+        consumed
+    })
 }
 pub(super) fn editor_shortcut(id: &str) -> Option<egui::KeyboardShortcut> {
     EDITOR_COMMANDS.iter().find(|c| c.id == id).and_then(|c| {
@@ -421,6 +451,15 @@ pub(super) fn editor_shortcut(id: &str) -> Option<egui::KeyboardShortcut> {
             .first()
             .map(|key| egui::KeyboardShortcut::new(modifiers(c.modifiers), *key))
     })
+}
+pub(super) fn prepare_editor_newlines(ctx: &egui::Context) {
+    // TextEdit ignores extra Shift/Alt on Return. Only exact Enter may reach it.
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            !matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+            if !exact_modifiers(*modifiers, egui::Modifiers::NONE))
+        })
+    });
 }
 pub(super) fn consume_editor(ctx: &egui::Context, id: &str) -> bool {
     EDITOR_COMMANDS
@@ -430,7 +469,7 @@ pub(super) fn consume_editor(ctx: &egui::Context, id: &str) -> bool {
             command
                 .keys
                 .iter()
-                .any(|key| ctx.input_mut(|i| i.consume_key(modifiers(command.modifiers), *key)))
+                .any(|key| consume_exact(ctx, modifiers(command.modifiers), *key))
         })
 }
 pub(super) fn palette_step(index: usize, count: usize, up: bool, down: bool) -> usize {
@@ -527,7 +566,7 @@ impl StudioApp {
             if command
                 .keys
                 .iter()
-                .any(|key| ctx.input_mut(|i| i.consume_key(modifiers, *key)))
+                .any(|key| consume_exact(ctx, modifiers, *key))
             {
                 if self
                     .disabled_reason(command.id, command.needs_document)
@@ -541,11 +580,21 @@ impl StudioApp {
         if let Some(id) = chosen {
             self.launch(id);
         }
-        if !text && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+        if !text
+            && ctx.input(|i| {
+                exact_modifiers(i.modifiers, egui::Modifiers::COMMAND)
+                    && i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+            })
+        {
             self.copy_selection(ctx);
         }
-        if !text && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete)) {
-            if let Some(view) = self.current() {
+        if !text && consume_exact(ctx, egui::Modifiers::NONE, Key::Delete) {
+            if self
+                .current()
+                .is_some_and(|d| d.selection.as_ref().is_some_and(|s| !s.ids.is_empty()))
+            {
+                self.delete_selection();
+            } else if let Some(view) = self.current() {
                 if let Some(annotation) = &view.annotation {
                     self.execute(
                         "delete_annotation",
@@ -556,11 +605,12 @@ impl StudioApp {
                 }
             }
         }
-        if !text && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        if !text && consume_exact(ctx, egui::Modifiers::NONE, Key::Escape) {
             self.tool = Tool::Select;
             self.gesture = None;
             if let Some(view) = self.current_mut() {
                 view.annotation = None;
+                view.selection = None;
             }
         }
     }
@@ -580,6 +630,7 @@ impl StudioApp {
             "ui.new" => self.request("new", json!({}), Pending::New),
             "ui.edit_pdf" => self.activate_mode("Edit"),
             "ui.export_pdf" => self.activate_mode("Convert"),
+            "ui.transfer" => self.begin_transfer(),
             "ui.fill_sign" => {
                 self.activate_mode("E-Sign");
                 self.inspector = Some("Forms".into());
@@ -673,7 +724,7 @@ impl StudioApp {
     }
     pub(super) fn shortcut_help(&mut self, ctx: &egui::Context) {
         let mut open = true;
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        if consume_exact(ctx, egui::Modifiers::NONE, Key::Escape) {
             self.shortcut_help_open = false;
             return;
         }
@@ -712,5 +763,64 @@ mod tests {
         assert_eq!(palette_step(0, 3, true, false), 2);
         assert_eq!(palette_step(2, 3, false, true), 0);
         assert_eq!(palette_step(50, 2, false, false), 1);
+    }
+    fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+    fn command_modifiers() -> egui::Modifiers {
+        egui::Modifiers::COMMAND
+            | if cfg!(target_os = "macos") {
+                egui::Modifiers::MAC_CMD
+            } else {
+                egui::Modifiers::CTRL
+            }
+    }
+    #[test]
+    fn shifted_save_and_redo_are_not_eaten_by_unshifted_commands() {
+        for key_code in [Key::S, Key::Z] {
+            let ctx = egui::Context::default();
+            let mut exact = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![key(key_code, command_modifiers() | egui::Modifiers::SHIFT)],
+                    ..Default::default()
+                },
+                |_| {
+                    assert!(!consume_exact(&ctx, egui::Modifiers::COMMAND, key_code));
+                    exact |= consume_exact(
+                        &ctx,
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        key_code,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            assert!(exact);
+        }
+    }
+    #[test]
+    fn alt_and_shift_do_not_trigger_plain_cancel_or_ctrl_apply() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    key(Key::Escape, egui::Modifiers::ALT),
+                    key(Key::Enter, command_modifiers() | egui::Modifiers::SHIFT),
+                ],
+                ..Default::default()
+            },
+            |_| {
+                assert!(!consume_editor(&ctx, "text.cancel"));
+                assert!(!consume_editor(&ctx, "text.commit"));
+                assert_eq!(ctx.input(|i| i.events.len()), 2);
+            },
+        );
+        output.textures_delta.clear();
     }
 }

@@ -143,7 +143,7 @@ pub struct DocumentView {
     pub inspect_page: Option<usize>,
     pub search: Vec<Value>,
     pub search_index: usize,
-    pub selection: Option<[f64; 4]>,
+    pub selection: Option<super::selection::WordSelection>,
     pub annotation: Option<Value>,
     pub annotation_original: Option<[f64; 4]>,
     pub reading_mode: ReadingMode,
@@ -204,9 +204,16 @@ pub enum Pending {
         operation: String,
         doc: Option<u64>,
         close_after: bool,
-        paste_index: Option<usize>,
     },
-    TextAt(u64, usize),
+    TextAt(u64, usize, u64),
+    TextPreview {
+        doc: u64,
+        serial: u64,
+    },
+    TextApply {
+        doc: u64,
+        serial: u64,
+    },
     Close(u64),
     Autosave,
     ExternalChanges,
@@ -283,17 +290,4 @@ pub struct Gesture {
     pub end: [f64; 2],
     pub points: Vec<[f64; 2]>,
     pub resize: Option<ResizeHandle>,
-}
-#[derive(Default)]
-pub struct TransferState {
-    pub source: String,
-    pub items: Vec<(String, String)>,
-    pub selected: usize,
-    pub auto_next: bool,
-    pub placements: Vec<Value>,
-    pub headers: Vec<String>,
-    pub rows: Vec<Value>,
-    pub key_value_count: usize,
-    pub color: [f32; 3],
-    pub preview_doc: Option<u64>,
 }

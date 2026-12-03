@@ -62,22 +62,40 @@ def main():
     # text edit / sample colour
     bg = doc.sample_color(0, (60, 168, 400, 184))
     print("[ok] bg sample", tuple(round(c, 2) for c in bg))
-    doc.replace_text(1, (55, 120, 520, 140), "Baris ini diganti oleh mesin edit teks.",
-                     12, "Helvetica", (0, 0, 0), bg)
+    info = doc.text_at(1, (100, 125), scope="line")
+    assert info and info["target"]["char_ids"]
+    assert doc.replace_text(
+        1, info["rect"], "Baris ini diganti oleh mesin edit teks.",
+        info["size"], info["font"], info["color"], bg,
+        baseline=info["baseline"], font_name=info["font_name"],
+        single=True, target=info["target"], write_rect=info["write_rect"])
     assert "diganti oleh mesin" in doc.text(1)
-    print("[ok] text replace")
+    print("[ok] exact character-targeted text replace")
 
-    # inline baseline edit (paragraph detect + reflow, same font path)
-    info = doc.text_at(0, (200, 170))
+    # Inline edits preserve the original font and reject next-row overflow.
+    info = doc.text_at(0, (200, 170), scope="line")
     assert info and info.get("baseline") is not None, "text_at gagal"
-    long_text = info["text"] + " Ditambah lagi supaya baris ikut ditata ulang."
-    doc.replace_text(0, info["rect"], long_text, info["size"], info["font"],
-                     info["color"], info["bg"], bold=info["bold"],
-                     italic=info["italic"], baseline=info["baseline"],
-                     single=info["single"], font_name=info["font_name"],
-                     line_gap=info["line_gap"])
-    assert "Ditambah lagi" in doc.text(0).replace("\n", " ")
-    print("[ok] inline baseline edit + reflow")
+    before = doc.text(0)
+    try:
+        doc.replace_text(
+            0, info["rect"], info["text"] + " too long" * 80,
+            info["size"], info["font"], info["color"], info["bg"],
+            baseline=info["baseline"], single=True,
+            font_name=info["font_name"], target=info["target"])
+        raise AssertionError("overflow must be rejected")
+    except ValueError:
+        assert doc.text(0) == before
+    new_text = info["text"].replace("Coba", "Uji")
+    doc.replace_text(
+        0, info["rect"], new_text, info["size"], info["font"],
+        info["color"], info["bg"], bold=info["bold"],
+        italic=info["italic"], baseline=info["baseline"],
+        single=info["single"], font_name=info["font_name"],
+        line_gap=info["line_gap"], target=info["target"],
+        write_rect=info["write_rect"])
+    assert "Uji sorot" in doc.text(0)
+    assert doc.text_at(0, (200, 170))["font_name"] == info["font_name"]
+    print("[ok] inline original-font edit + atomic overflow rejection")
 
     # save as
     out = os.path.join(tmp, "edited.pdf")

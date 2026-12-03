@@ -274,13 +274,13 @@ impl StudioApp {
         }
     }
     fn command_palette(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        if commands::consume_exact(ctx, egui::Modifiers::NONE, egui::Key::Escape) {
             self.palette_open = false;
             return;
         }
-        let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
-        let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-        let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let up = commands::consume_exact(ctx, egui::Modifiers::NONE, egui::Key::ArrowUp);
+        let down = commands::consume_exact(ctx, egui::Modifiers::NONE, egui::Key::ArrowDown);
+        let enter = commands::consume_exact(ctx, egui::Modifiers::NONE, egui::Key::Enter);
         let mut index = self.palette_index;
         let mut open = true;
         let mut chosen = None;

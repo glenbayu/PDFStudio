@@ -66,8 +66,9 @@ class Sidecar:
             raise AssertionError(response["error"])
         return response["result"]
 
-    def execute(self, doc, operation, **args):
-        return self.ok("execute", doc=doc, operation=operation, args=args)
+    def execute(self, doc, operation, *, expected_revision=None, **args):
+        return self.ok("execute", doc=doc, operation=operation, args=args,
+                       expected_revision=expected_revision)
 
     def close(self):
         if self.process.poll() is None:
@@ -256,12 +257,13 @@ class NativeBackendTests(unittest.TestCase):
             scanned = api.execute("scan_transfer", {"page": 0}, source)["value"]
             self.assertTrue(any(value == "ALICE" for _label, value in scanned["paste_items"]))
             field = api.execute("add_form_field", {"page": 0, "rect": [40, 80, 300, 110], "kind": "text", "name": "Nama"}, target)["value"]
-            planned = api.execute("plan_template_fill", {"page": 0}, target)["value"]
+            planned = api.execute("plan_template_fill", {"page": 0}, target)["value"]["placements"]
             self.assertTrue(any(p["widget_name"] == field and p["text"] == "ALICE" and p["enabled"] for p in planned))
-            edited = {"key_values": [["Nama", "BOB"]]}
+            edited = {"key_values": [["Nama", "BOB"]], "source": scanned["source"]}
             planned = api.execute("plan_template_fill", {"page": 0, "source": edited}, target)["value"]
-            self.assertTrue(any(p["widget_name"] == field and p["text"] == "BOB" for p in planned))
-            api.execute("apply_placements", {"placements": planned}, target)
+            self.assertTrue(any(p["widget_name"] == field and p["text"] == "BOB" for p in planned["placements"]))
+            api.execute("apply_placements", {"placements": planned["placements"], "source": planned["source"]},
+                        target, expected_revision=planned["destination"]["revision"])
             widgets = api.inspect(target, 0)["widgets"]
             self.assertEqual("BOB", next(w["value"] for w in widgets if w["name"] == field))
 
@@ -475,6 +477,147 @@ class NativeBackendTests(unittest.TestCase):
             self.assertEqual(prior_output, output.read_bytes())
             self.assertEqual(original_first, first.read_bytes())
             self.assertEqual(original_second, second.read_bytes())
+
+    @staticmethod
+    def edit_args(info, text, runs=None):
+        args = {key: info[key] for key in (
+            "rect", "font", "color", "bg", "bold", "italic", "baseline", "single",
+            "font_name", "line_gap", "indent", "align", "target") if key in info}
+        args.update(page=0, new_text=text, fontsize=info["size"],
+                    runs=runs or [{**info["runs"][0], "text": text}])
+        return args
+
+    def test_rpc_mixed_fonts_edit_preserves_heading_neighbor_and_saved_fonts(self):
+        with tempfile.TemporaryDirectory() as folder, sidecar(folder) as rpc:
+            source = Path(folder) / "mixed_numbers.pdf"
+            output = Path(folder) / "edited.pdf"
+            with fitz.open() as fixture:
+                page = fixture.new_page()
+                page.insert_text((72, 90), "FAMILY RECORD", fontname="hebo", fontsize=18)
+                page.insert_text((72, 120), "No. ", fontname="helv", fontsize=14)
+                page.insert_text((100, 120), "12004567", fontname="cour", fontsize=14)
+                page.insert_text((300, 120), "Neighbor label", fontsize=11)
+                fixture.save(source)
+                heading = tuple(page.search_for("FAMILY RECORD")[0])
+                neighbor = tuple(page.search_for("Neighbor label")[0])
+            source_bytes = source.read_bytes()
+            opened = rpc.ok("open", path=str(source))
+            info = rpc.ok("text_at", doc=opened["id"], page=0, point=[110, 115], scope="line")
+            runs = [{**run, "text": run["text"].replace("12004567", "1200456712")}
+                    for run in info["runs"]]
+            text = "".join(run["text"] for run in runs)
+            args = self.edit_args(info, text, runs)
+            args["write_rect"] = [72, 100, 250, 127]
+            rpc.execute(opened["id"], "replace_text", expected_revision=opened["revision"], **args)
+            rpc.execute(opened["id"], "save_as", out_path=str(output))
+            with fitz.open(output) as saved:
+                page = saved[0]
+                self.assertTrue(page.search_for("1200456712"))
+                self.assertEqual(heading, tuple(page.search_for("FAMILY RECORD")[0]))
+                self.assertEqual(neighbor, tuple(page.search_for("Neighbor label")[0]))
+                spans = [span for block in page.get_text("dict")["blocks"]
+                         for line in block.get("lines", []) for span in line["spans"]]
+                digits = next(span for span in spans if "1200456712" in span["text"])
+                self.assertIn("Courier", digits["font"])
+                prefix = next(span for span in spans if "No." in span["text"])
+                self.assertIn("Helvetica", prefix["font"])
+            self.assertEqual(source_bytes, source.read_bytes())
+
+    def test_rpc_pdf_text_preview_is_real_read_only_and_rejects_stale_apply(self):
+        with tempfile.TemporaryDirectory() as folder, sidecar(folder) as rpc:
+            source = Path(folder) / "preview.pdf"
+            make_pdf(source)
+            original = source.read_bytes()
+            opened = rpc.ok("open", path=str(source))
+            ident = opened["id"]
+            info = rpc.ok("text_at", doc=ident, page=0, point=[90, 96])
+            args = self.edit_args(info, "Edited paragraph")
+            preview = rpc.ok("preview_text", doc=ident, expected_revision=opened["revision"], args=args)
+            original_render = rpc.ok("render", doc=ident, page=0, zoom=2.0, clip=preview["rect"])
+            self.assertNotEqual(fitz.Pixmap(preview["path"]).samples,
+                                fitz.Pixmap(original_render["path"]).samples)
+            self.assertEqual(opened, rpc.ok("state")["documents"][0])
+            self.assertEqual(original, source.read_bytes())
+            self.assertTrue(rpc.ok("search", doc=ident, query="Original paragraph"))
+            self.assertEqual([], rpc.ok("search", doc=ident, query="Edited paragraph"))
+            changed = rpc.execute(ident, "add_note", page=0, point=[30, 30], text="Independent edit")["document"]
+            rejected = rpc.request("execute", doc=ident, operation="replace_text",
+                                   expected_revision=opened["revision"], args=args)
+            self.assertEqual("stale_revision", rejected["error"]["code"])
+            self.assertEqual(changed, rpc.ok("state")["documents"][0])
+            self.assertTrue(rpc.ok("search", doc=ident, query="Original paragraph"))
+
+    def test_rpc_delete_disjoint_words_preserves_neighbors_rules_and_one_undo(self):
+        with tempfile.TemporaryDirectory() as folder, sidecar(folder) as rpc:
+            source = Path(folder) / "select.pdf"
+            output = Path(folder) / "deleted.pdf"
+            with fitz.open() as fixture:
+                page = fixture.new_page()
+                page.draw_rect(fitz.Rect(60, 75, 300, 150), color=(0, 0, 0), width=1)
+                page.insert_text((72, 100), "Alpha beta gamma")
+                page.insert_text((72, 125), "Delta epsilon")
+                kept = {text: tuple(page.search_for(text)[0]) for text in ("Alpha", "gamma", "epsilon")}
+                fixture.save(source)
+            opened = rpc.ok("open", path=str(source))
+            ident = opened["id"]
+            model = rpc.ok("inspect", doc=ident, page=0)["text_model"]
+            ids = [char for word in model["words"] if word["text"] in ("beta", "Delta")
+                   for char in word["chars"]]
+            edited = rpc.execute(ident, "delete_text", expected_revision=opened["revision"],
+                                 page=0, char_ids=ids)["document"]
+            self.assertTrue(edited["can_undo"])
+            rpc.execute(ident, "save_as", out_path=str(output))
+            with fitz.open(output) as saved:
+                page = saved[0]
+                self.assertFalse(page.search_for("beta"))
+                self.assertFalse(page.search_for("Delta"))
+                for text, original_rect in kept.items():
+                    actual = tuple(page.search_for(text)[0])
+                    self.assertTrue(all(abs(a - b) < 0.05 for a, b in zip(actual, original_rect)),
+                                    (text, actual, original_rect))
+                self.assertTrue(any(d["rect"] == fitz.Rect(60, 75, 300, 150)
+                                    and d["color"] == (0, 0, 0) and d["width"] == 1
+                                    for d in page.get_drawings()))
+            rpc.execute(ident, "undo")
+            self.assertTrue(rpc.ok("search", doc=ident, query="beta"))
+            self.assertTrue(rpc.ok("search", doc=ident, query="Delta"))
+            self.assertFalse(rpc.ok("state")["documents"][0]["can_undo"])
+            stale = rpc.request("execute", doc=ident, operation="delete_text",
+                                expected_revision=opened["revision"], args={"page": 0, "char_ids": ids})
+            self.assertEqual("stale_revision", stale["error"]["code"])
+
+    def test_rpc_transfer_plan_is_read_only_and_source_target_revisions_are_enforced(self):
+        with tempfile.TemporaryDirectory() as folder, sidecar(folder) as rpc:
+            source = Path(folder) / "source.pdf"
+            with fitz.open() as fixture:
+                page = fixture.new_page()
+                page.insert_text((72, 100), "Nama: Alice Example")
+                page.insert_text((72, 130), "Alamat: Jalan Demo")
+                fixture.save(source)
+            original = source.read_bytes()
+            source_info = rpc.ok("open", path=str(source))
+            scanned = rpc.execute(source_info["id"], "scan_transfer", page=0)["value"]
+            target = rpc.ok("new")
+            target = rpc.execute(target["id"], "add_form_field", page=0, rect=[72, 90, 300, 115],
+                                 kind="text", name="Nama")["document"]
+            plan = rpc.execute(target["id"], "plan_template_fill", expected_revision=target["revision"],
+                               page=0, source=scanned, review_revision=7)["value"]
+            self.assertEqual(7, plan["review_revision"])
+            self.assertEqual({"doc": target["id"], "page": 0, "revision": target["revision"]},
+                             plan["destination"])
+            self.assertEqual("", rpc.ok("inspect", doc=target["id"], page=0)["widgets"][0]["value"])
+            newer = rpc.execute(target["id"], "add_note", page=0, point=[30, 30], text="Target changed")["document"]
+            stale_target = rpc.request("execute", doc=target["id"], operation="apply_placements",
+                                       expected_revision=target["revision"],
+                                       args={"placements": plan["placements"], "source": scanned["source"]})
+            self.assertEqual("stale_revision", stale_target["error"]["code"])
+            rpc.execute(source_info["id"], "add_note", page=0, point=[30, 30], text="Source changed")
+            stale_source = rpc.request("execute", doc=target["id"], operation="apply_placements",
+                                       expected_revision=newer["revision"],
+                                       args={"placements": plan["placements"], "source": scanned["source"]})
+            self.assertEqual("stale_revision", stale_source["error"]["code"])
+            self.assertEqual("", rpc.ok("inspect", doc=target["id"], page=0)["widgets"][0]["value"])
+            self.assertEqual(original, source.read_bytes())
 
 
 if __name__ == "__main__":

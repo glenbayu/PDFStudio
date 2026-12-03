@@ -81,11 +81,12 @@ def test_paragraph_reflow(client, tmp):
     source = tmp / "paragraph.pdf"
     build(str(source))
     ident = client.request("open", path=str(source))["id"]
-    info = client.request("text_at", doc=ident, page=0, point=[120, 170])
+    info = client.request("text_at", doc=ident, page=0, point=[120, 170], scope="paragraph")
     assert info and "Coba" in info["text"], info
     args = {key: info[key] for key in (
         "rect", "font", "color", "bg", "bold", "italic", "baseline", "single",
-        "font_name", "line_gap", "indent", "align", "style_fonts") if key in info}
+        "font_name", "line_gap", "indent", "align", "target") if key in info}
+    args["line_gap"] = 13.5  # Explicit leading fits two 12pt lines before the next paragraph.
     client.execute(ident, "replace_text", page=0, fontsize=info["size"],
                    new_text="Baris satu\nBaris dua", **args)
     output = tmp / "paragraph_saved.pdf"
@@ -95,7 +96,7 @@ def test_paragraph_reflow(client, tmp):
         assert page.search_for("Baris satu") and page.search_for("Baris dua")
         assert not page.search_for("Coba sorot")
         first, second = page.search_for("Baris satu")[0], page.search_for("Baris dua")[0]
-        assert second.y0 > first.y0, (first, second)
+        assert abs((second.y0 - first.y0) - 13.5) < 0.05, (first, second)
         assert page.search_for("Klik di sini"), "Editing one paragraph removed its neighbour"
     print("[ok] paragraph replacement preserves explicit newline and adjacent text after save")
 
@@ -109,7 +110,7 @@ def test_transfer_operations(client, tmp):
         doc.save(source)
     source_id = client.request("open", path=str(source))["id"]
     scanned = client.execute(source_id, "scan_transfer", page=0)["value"]
-    assert scanned["source"] == {"doc": source_id, "page": 0}
+    assert scanned["source"] == {"doc": source_id, "page": 0, "revision": 0}
     assert any("Alice Example" == value for _label, value in scanned["paste_items"]), scanned
     target = client.request("new")
     target_id = target["id"]
@@ -120,15 +121,22 @@ def test_transfer_operations(client, tmp):
     edited = dict(scanned)
     edited["key_values"] = [[key, "Bob Reviewed" if value == "Alice Example" else value]
                             for key, value in scanned["key_values"]]
-    plan = client.execute(target_id, "plan_template_fill", page=0, source=edited)["value"]
+    planned = client.execute(target_id, "plan_template_fill", page=0, source=edited)["value"]
+    plan = planned["placements"]
     chosen = {placement["widget_name"]: placement for placement in plan}
     assert chosen["Nama"]["text"] == "Bob Reviewed", plan
     assert chosen["Alamat"]["text"] == "Jalan Melati 7", plan
     chosen["Alamat"]["enabled"] = False
-    assert client.execute(target_id, "apply_placements", placements=plan)["value"] == 1
-    # Click-to-paste is the add_text operation with a selected scan item.
-    client.execute(target_id, "add_text", page=0, rect=[72, 240, 400, 270],
-                   text="Alice Example", fontsize=12)
+    applied = client.execute(target_id, "apply_placements", placements=plan,
+                             source=planned["source"],
+                             expected_revision=planned["destination"]["revision"])
+    assert applied["value"] == 1
+    # Manual Transfer uses the same reviewed placement transaction as templates.
+    manual = {"kind": "kv", "row_label": "Manual", "source_header": "Nama",
+              "target_header": "Manual", "page": 0, "rect": [72, 240, 400, 270],
+              "text": "Alice Example", "fontsize": 12}
+    client.execute(target_id, "apply_placements", placements=[manual], source=scanned["source"],
+                   expected_revision=applied["document"]["revision"])
     output = tmp / "transfer_saved.pdf"
     client.execute(target_id, "save_as", out_path=str(output))
     with fitz.open(output) as doc:

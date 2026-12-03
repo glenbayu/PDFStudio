@@ -140,7 +140,9 @@ impl StudioApp {
         }
     }
     pub(super) fn activate_mode(&mut self, mode: &str) {
-        self.commit_text_editor();
+        if !self.guard_text_editor() {
+            return;
+        }
         self.mode = mode.into();
         self.prefs.tools_open = true;
         self.tools_query.clear();
@@ -185,11 +187,11 @@ impl StudioApp {
                 true,
             ),
             (
-                "scan_transfer",
+                "ui.transfer",
                 "scan-text",
                 "Scan & paste data",
                 "teal",
-                true,
+                false,
             ),
         ] {
             let reason = self.disabled_reason(id, needs_document);

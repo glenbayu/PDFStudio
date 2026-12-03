@@ -19,7 +19,7 @@ class RpcError(AssertionError):
 
 
 class NativeClient:
-    def __init__(self, directory):
+    def __init__(self, directory, *, backend_executable=None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
@@ -31,9 +31,11 @@ class NativeClient:
         env["PYTHONIOENCODING"] = "utf-8"
         self.log_path = self.directory / "backend.stderr.log"
         self.log = self.log_path.open("w", encoding="utf-8")
+        command = ([str(backend_executable)] if backend_executable else
+                   [sys.executable, "-u", str(ROOT / "backend.py")])
         try:
             self.process = subprocess.Popen(
-                [sys.executable, "-u", str(ROOT / "backend.py")],
+                command,
                 cwd=self.directory, env=env, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=self.log,
                 text=True, encoding="utf-8", bufsize=1)
@@ -74,8 +76,9 @@ class NativeClient:
             raise RpcError(response["error"])
         return response["result"]
 
-    def execute(self, doc, operation, **args):
-        return self.request("execute", doc=doc, operation=operation, args=args)
+    def execute(self, doc, operation, *, expected_revision=None, **args):
+        return self.request("execute", doc=doc, operation=operation, args=args,
+                            expected_revision=expected_revision)
 
     def reject(self, method, code, **params):
         try:

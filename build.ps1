@@ -3,7 +3,7 @@ param([switch]$SkipInstaller)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 Set-Location $root
-$version = '2.0'
+$version = '2.0.1'
 
 function Invoke-Checked([scriptblock]$Command, [string]$Description) {
     & $Command

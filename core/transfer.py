@@ -21,6 +21,7 @@ class ExtractedData:
     table_rows: list[dict[str, str]] = field(default_factory=list)
     raw_lines: list[str] = field(default_factory=list)
     used_ocr: bool = False
+    diagnostics: dict = field(default_factory=dict)
 
     def all_paste_items(self) -> list[tuple[str, str]]:
         """Flat list of (label, value) items convenient for Click-to-Paste."""
@@ -240,43 +241,109 @@ def header_similarity(a: str, b: str) -> float:
 
 
 def match_header_key(target: str, candidates: list[str], min_score: float = 0.65) -> str | None:
-    best_key = None
-    best_score = 0.0
-    for c in candidates:
-        sc = header_similarity(target, c)
-        if sc > best_score:
-            best_score = sc
-            best_key = c
-    return best_key if best_score >= min_score else None
+    scores = sorted(((header_similarity(target, key), key) for key in set(candidates)), reverse=True)
+    if not scores or scores[0][0] < min_score:
+        return None
+    # An ambiguous label must never choose a person's value by list order.
+    if len(scores) > 1 and abs(scores[0][0] - scores[1][0]) < 0.05:
+        return None
+    return scores[0][1]
+
+
+def assess_text_quality(words, page_rect, images) -> dict:
+    """Assess observable extraction coverage, not OCR recognition confidence.
+
+    ``images`` accepts ``page.get_image_info()`` dictionaries or rectangles.
+    A few vector labels do not establish that a large raster form is readable.
+    """
+    page = fitz.Rect(page_rect)
+    page_area = max(1.0, page.get_area())
+    clean = [w for w in words if len(w) >= 5 and str(w[4]).strip()]
+    rects = []
+    for image in images:
+        box = image.get("bbox") if isinstance(image, dict) else image
+        if box is None:
+            continue
+        rect = fitz.Rect(box) & page
+        if not rect.is_empty:
+            rects.append(rect)
+    # Union area via vertical strips; overlapping images must not inflate coverage.
+    xs = sorted({x for rect in rects for x in (rect.x0, rect.x1)})
+    image_area = 0.0
+    for left, right in zip(xs, xs[1:]):
+        bands = sorted((r.y0, r.y1) for r in rects if r.x0 < right and r.x1 > left)
+        end = float("-inf")
+        for top, bottom in bands:
+            image_area += (right - left) * max(0.0, bottom - max(top, end))
+            end = max(end, bottom)
+    characters = sum(len(str(w[4]).strip()) for w in clean)
+    bad_characters = sum(str(w[4]).count("\ufffd") for w in clean)
+    text_area = sum((fitz.Rect(w[:4]) & page).get_area() for w in clean)
+    warnings = []
+    if len(clean) < 3:
+        warnings.append("Little or no native text was extracted; OCR is needed.")
+    if bad_characters:
+        warnings.append("Native text contains replacement characters; verify all extracted values.")
+    low_coverage_images = 0
+    for rect in rects:
+        if rect.get_area() / page_area < 0.15:
+            continue
+        occupied = set()
+        for word in clean:
+            box = fitz.Rect(word[:4]) & rect
+            if box.is_empty:
+                continue
+            for row in range(8):
+                for col in range(8):
+                    cell = fitz.Rect(rect.x0 + col * rect.width / 8, rect.y0 + row * rect.height / 8,
+                                     rect.x0 + (col + 1) * rect.width / 8, rect.y0 + (row + 1) * rect.height / 8)
+                    if box.intersects(cell):
+                        occupied.add((row, col))
+        if len(occupied) < 24:
+            low_coverage_images += 1
+    if low_coverage_images:
+        warnings.append("Large raster regions have sparse native text; extraction may omit scanned fields.")
+    return {
+        "needs_ocr": len(clean) < 3 or bool(bad_characters) or bool(low_coverage_images),
+        "native_word_count": len(clean), "native_character_count": characters,
+        "image_count": len(rects), "image_area_ratio": min(1.0, image_area / page_area),
+        "text_area_ratio": min(1.0, text_area / page_area),
+        "low_coverage_image_count": low_coverage_images, "warnings": warnings,
+    }
+
+
+def _merge_page_words(native, recognized):
+    """Prefer native glyphs wherever OCR overlaps; retain OCR-only regions."""
+    merged = list(native)
+    for word in recognized:
+        box = fitz.Rect(word[:4])
+        duplicate = False
+        for existing in merged:
+            other = fitz.Rect(existing[:4])
+            overlap = (box & other).get_area()
+            smaller = min(box.get_area(), other.get_area())
+            if smaller > 0 and overlap / smaller >= 0.5:
+                duplicate = True
+                break
+        if not duplicate:
+            merged.append(word)
+    return sorted(merged, key=lambda word: (word[1], word[0]))
 
 
 def extract_page_words(pdf_doc, pno: int, *, dpi: int = 300,
                        precomputed_ocr: dict | None = None,
                        img_w: float = 0.0) -> tuple[list[tuple[float, float, float, float, str]], bool]:
-    """Return [(x0, y0, x1, y1, text), ...] in PDF points + whether OCR ran."""
+    """Read native and OCR words without adding an OCR layer to the document."""
     raw = pdf_doc.words(pno)
     clean = [(float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4]).strip())
              for w in raw if len(w) >= 5 and str(w[4]).strip()]
-    if len(clean) >= 3:
+    page = pdf_doc.doc[pno]
+    quality = assess_text_quality(clean, page.rect, page.get_image_info())
+    if not quality["needs_ocr"] and precomputed_ocr is None:
         return clean, False
 
-    page = pdf_doc.doc[pno]
-    if precomputed_ocr is not None:
-        iw = float(precomputed_ocr.get("width") or img_w or 1.0)
-        scale = page.rect.width / max(1.0, iw)
-        out = []
-        for ln in precomputed_ocr.get("lines", []):
-            for w in ln.get("words", []):
-                t = str(w.get("t") or "").strip()
-                if not t:
-                    continue
-                x, y = float(w["x"]), float(w["y"])
-                ww, hh = float(w["w"]), float(w["h"])
-                if ww > 0 and hh > 0:
-                    out.append((x * scale, y * scale, (x + ww) * scale, (y + hh) * scale, t))
-        return out, True
-
-    if _winocr.available():
+    data = precomputed_ocr
+    if data is None and _winocr.available():
         pix = page.get_pixmap(dpi=dpi, alpha=False)
         fd, png = tempfile.mkstemp(prefix="pdfstudio_xfer_", suffix=".png")
         os.close(fd)
@@ -284,29 +351,28 @@ def extract_page_words(pdf_doc, pno: int, *, dpi: int = 300,
             pix.save(png)
             data = _winocr.recognize(png)
         finally:
-            try:
-                os.unlink(png)
-            except Exception:
-                pass
-        img_w_eff = float(data.get("width") or pix.width or 1.0)
-        scale = page.rect.width / max(1.0, img_w_eff)
+            os.unlink(png)
+        img_w = float(pix.width)
+    if data is not None:
+        if data.get("ok") is False:
+            raise RuntimeError(data.get("error") or "OCR could not read this page")
+        scale = page.rect.width / max(1.0, float(data.get("width") or img_w or page.rect.width))
         out = []
-        for ln in data.get("lines", []):
-            for w in ln.get("words", []):
-                t = str(w.get("t") or "").strip()
-                if not t:
-                    continue
-                x, y = float(w["x"]), float(w["y"])
-                ww, hh = float(w["w"]), float(w["h"])
-                if ww > 0 and hh > 0:
-                    out.append((x * scale, y * scale, (x + ww) * scale, (y + hh) * scale, t))
-        return out, True
+        for line in data.get("lines", []):
+            for word in line.get("words", []):
+                text = str(word.get("t") or "").strip()
+                x, y = float(word["x"]), float(word["y"])
+                width, height = float(word["w"]), float(word["h"])
+                if text and width > 0 and height > 0:
+                    out.append((x * scale, y * scale, (x + width) * scale, (y + height) * scale, text))
+        return _merge_page_words(clean, out), True
 
     if pdf_doc.ocr_available():
-        pdf_doc.ocr_page(pno, dpi=dpi)
-        raw2 = pdf_doc.words(pno)
-        return ([(float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4]).strip())
-                 for w in raw2 if len(w) >= 5 and str(w[4]).strip()], True)
+        # TextPage OCR is read-only, unlike PdfDoc.ocr_page's inserted layer.
+        textpage = page.get_textpage_ocr(dpi=dpi, full=True)
+        recognized = [tuple(w[:4]) + (str(w[4]).strip(),) for w in page.get_text("words", textpage=textpage)
+                      if str(w[4]).strip()]
+        return _merge_page_words(clean, recognized), True
     return clean, False
 
 
@@ -819,9 +885,20 @@ def _extract_kv_pairs(lines: list[dict], first_table_y: float | None) -> list[tu
 def parse_document_data(pdf_doc, pno: int, *, precomputed_ocr: dict | None = None,
                         img_w: float = 0.0) -> ExtractedData:
     """Scan a page (native text or OCR) and return structured Header Key-Values + Column-Named Table."""
+    # Diagnostics retain the pre-OCR observations and report actual OCR outcomes.
     words, used_ocr = extract_page_words(pdf_doc, pno, precomputed_ocr=precomputed_ocr, img_w=img_w)
+    original_page = pdf_doc.doc[pno]
+    diagnostics = assess_text_quality(pdf_doc.words(pno), original_page.rect, original_page.get_image_info())
     page = pdf_doc.doc[pno]
     lines = _group_lines(words)
+    diagnostics["used_ocr"] = used_ocr
+    diagnostics["extracted_word_count"] = len(words)
+    if diagnostics["needs_ocr"] and not used_ocr:
+        diagnostics["warnings"].append("OCR is unavailable; the review contains native text only and may be incomplete.")
+    if used_ocr:
+        diagnostics["warnings"].append("OCR text is not verified. Review names, numbers and empty fields before transfer.")
+    if not words:
+        diagnostics["warnings"].append("No readable text was found. No personal data has been inferred.")
     v_segs, _h_ys = _detect_grid_lines(page)
     sections = _find_table_sections(lines, page.rect.width, v_segs)
     first_table_y = sections[0]["header_y0"] if sections else None
@@ -883,6 +960,7 @@ def parse_document_data(pdf_doc, pno: int, *, precomputed_ocr: dict | None = Non
         table_rows=merged_rows,
         raw_lines=[ln["text"] for ln in lines],
         used_ocr=used_ocr,
+        diagnostics=diagnostics,
     )
 
 
@@ -916,10 +994,13 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
             wlabel = w.get("label") or w.get("name") or ""
             m_kv = match_header_key(wlabel, kv_keys)
             if m_kv:
+                value = str(flat_kv[m_kv] or "").strip()
+                exact = normalize_header(wlabel) == normalize_header(m_kv)
                 placements.append(FillPlacement(
                     kind="widget", row_label="Form", source_header=m_kv,
                     target_header=wlabel, page=target_pno, rect=w.get("rect"),
-                    text=flat_kv[m_kv], widget_name=w["name"], enabled=True, status="Cocok (Form)",
+                    text=value, widget_name=w["name"], enabled=bool(value) and exact,
+                    status="Cocok (Form)" if value and exact else ("Review suggested match" if value else "Empty source value"),
                 ))
             else:
                 placements.append(FillPlacement(
@@ -942,6 +1023,9 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
     # 2a. Key-Value blank spots (labels with empty value after `:` or blank box beside label)
     kv_dict = {k: v for k, v in source.key_values}
     kv_keys = list(kv_dict.keys())
+    # Recognition asks whether a segment is a label, not which source value to
+    # choose. Canonical aliases appearing in both vocabularies are one label.
+    label_keys = sorted({normalize_header(key) for key in kv_keys + _KV_KNOWN_KEYS})
     used_kv_targets: set[str] = set()
     for ln in lines:
         if first_table_y is not None and ln["y0"] >= first_table_y - 4.0:
@@ -957,13 +1041,13 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
                 lbl = txt.split(":", 1)[0].strip()
             else:
                 # Also match blank labels where OCR dropped `:` (when no value segment follows it)
-                m_blank = match_header_key(txt, kv_keys, min_score=0.72)
+                m_blank = match_header_key(txt, label_keys, min_score=0.72)
                 if not m_blank or len(txt) > 35:
                     continue
-                if si + 1 < len(segs) and not match_header_key(segs[si + 1]["text"], kv_keys + _KV_KNOWN_KEYS, min_score=0.72):
+                if si + 1 < len(segs) and not match_header_key(segs[si + 1]["text"], label_keys, min_score=0.72):
                     # Next segment is already a populated value (or not a blank label) -> don't overwrite unless empty
                     continue
-                lbl = m_blank
+                lbl = txt
             m_kv = match_header_key(lbl, kv_keys)
             nl = normalize_header(lbl)
             if m_kv and nl not in used_kv_targets:
@@ -978,7 +1062,15 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
                     target_header=lbl, page=target_pno,
                     rect=(rx0, ln["y0"] - 1.0, rx1, ln["y1"] + 3.0),
                     text=val, fontsize=_fit_fontsize(val, rx1 - rx0, max_size=min(13.0, ln["h"] * 1.05)),
-                    enabled=True, status="Cocok",
+                    enabled=bool(val.strip()) and normalize_header(lbl) == normalize_header(m_kv),
+                    status="Cocok" if normalize_header(lbl) == normalize_header(m_kv) else "Review suggested match",
+                ))
+            elif not m_kv and lbl and nl not in used_kv_targets:
+                used_kv_targets.add(nl)
+                placements.append(FillPlacement(
+                    kind="unmatched", row_label="Header", source_header="—",
+                    target_header=lbl, page=target_pno, rect=None, text="",
+                    enabled=False, status="Empty (no matching source field)",
                 ))
 
     # 2b. Table column mapping
@@ -1034,7 +1126,9 @@ def plan_template_fill(source: ExtractedData, target_doc, target_pno: int, *,
                     kind="table", row_label=f"Baris {r_idx + 1}",
                     source_header=matched_src, target_header=col_name,
                     page=target_pno, rect=(cx0, ry0 + 1.0, cx1, ry1 - 0.5),
-                    text=val, fontsize=fsize, enabled=True, status="Cocok",
+                    text=val, fontsize=fsize,
+                    enabled=normalize_header(col_name) == normalize_header(matched_src),
+                    status="Cocok" if normalize_header(col_name) == normalize_header(matched_src) else "Review suggested match",
                 ))
 
     return placements
@@ -1045,7 +1139,7 @@ def apply_placements(pdf_doc, placements: list[FillPlacement], *,
     """Write enabled placements onto *pdf_doc* and return count written."""
     written = 0
     for pl in placements:
-        if not pl.enabled or not (pl.text or "").strip():
+        if not pl.enabled or pl.kind == "unmatched" or not (pl.text or "").strip():
             continue
         if pl.kind == "widget" and pl.widget_name:
             if pdf_doc.set_widget(pl.page, pl.widget_name, pl.text):

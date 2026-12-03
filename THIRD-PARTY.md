@@ -9,6 +9,7 @@ PDF Studio menggunakan frontend Rust dan proses mesin dokumen Python. Komponen u
 | PyMuPDF | 1.28 | AGPL-3.0 | https://pymupdf.readthedocs.io |
 | pyHanko | 0.38 | MIT | https://pyhanko.readthedocs.io |
 | cryptography | 50.x | Apache-2.0 / BSD-3-Clause | https://cryptography.io |
+| fontTools | 4.69.1 | MIT | https://github.com/fonttools/fonttools |
 | Tesseract OCR (opsional) | 5.x | Apache-2.0 | https://github.com/tesseract-ocr/tesseract |
 | egui / eframe | 0.37 | MIT / Apache-2.0 | https://github.com/emilk/egui |
 | Inter | berkas dari clone PDFCraft | OFL-1.1 | https://rsms.me/inter/ |

@@ -20,7 +20,7 @@ import tempfile
 import time
 import uuid
 
-from core.pdfdoc import PdfDoc, fitz, make_self_signed_pfx, create_pdf_from_images, _paragraphs
+from core.pdfdoc import PdfDoc, fitz, make_self_signed_pfx, create_pdf_from_images
 from core import exporter, ocr as windows_ocr, recovery, signatures, transfer
 
 
@@ -106,7 +106,8 @@ register("export_docx", exporter.export_docx, "Export", [OUT, PAGES, F("include_
 register("annot_text_markup", PdfDoc.annot_text_markup, "Comments", [PAGE, RECT, F("kind", "choice", "highlight", choices=["highlight", "underline", "strikeout", "squiggly"]), F("color", "color", [1.0, 0.85, 0.2]), F("opacity", "number", 0.4)])
 register("add_note", PdfDoc.add_note, "Comments", [PAGE, POINT, TEXT, F("color", "color", [1.0, 0.85, 0.2])])
 register("add_text", PdfDoc.add_text, "Edit", [PAGE, RECT, TEXT, SIZE, FONT, COLOR, F("align", "integer", 0), BOLD, ITALIC])
-register("replace_text", PdfDoc.replace_text, "Edit", [PAGE, RECT, F("new_text", "multiline", ""), SIZE, FONT, COLOR, F("bg", "color", [1, 1, 1]), BOLD, ITALIC, F("baseline", "number"), F("single", "boolean", False), F("font_name"), F("line_gap", "number"), F("indent", "number", 0.0), F("align", "choice", "left", choices=["left", "center", "right", "justify"]), F("rich_runs", "json"), F("style_fonts", "json"), F("write_rect", "rect")])
+register("replace_text", PdfDoc.replace_text, "Edit", [PAGE, RECT, F("new_text", "multiline", ""), SIZE, FONT, COLOR, F("bg", "color", [1, 1, 1]), BOLD, ITALIC, F("baseline", "number"), F("single", "boolean", False), F("font_name"), F("line_gap", "number"), F("indent", "number", 0.0), F("align", "choice", "left", choices=["left", "center", "right", "justify"]), F("runs", "json"), F("target", "json"), F("font_override", "choice", choices=["Helvetica", "Times", "Courier"]), F("write_rect", "rect")])
+register("delete_text", PdfDoc.delete_text, "Edit", [PAGE, F("char_ids", "json", [], True)], kind="action")
 register("add_ink", PdfDoc.add_ink, "Comments", [PAGE, F("strokes", "json", None, True), COLOR, F("width", "number", 2.0)], kind="tool")
 register("add_shape", PdfDoc.add_shape, "Comments", [PAGE, RECT, F("kind", "choice", "rect", choices=["rect", "circle"]), COLOR, WIDTH])
 register("insert_image", PdfDoc.insert_image, "Edit", [PAGE, RECT, F("image_path", "file", None, True), F("keep_proportion", "boolean", True)])
@@ -206,7 +207,8 @@ class NativeBackend:
     def dispatch(self, method, params):
         handlers = {"hello": self.hello, "open": self.open, "new": self.new,
                     "state": self.state, "inspect": self.inspect, "render": self.render,
-                    "text_at": self.text_at, "search": self.search, "execute": self.execute,
+                    "text_at": self.text_at, "preview_text": self.preview_text,
+                    "search": self.search, "execute": self.execute,
                     "close": self.close, "autosave": self.autosave, "shutdown": self.shutdown,
                     "external_changes": self.external_changes, "comments": self.comments}
         handler = handlers.get(method)
@@ -236,7 +238,7 @@ class NativeBackend:
                 "metadata": pdf.metadata, "encrypted": item.encrypted, "has_signatures": pdf.has_signatures()}
 
     def hello(self):
-        return {"protocol": 1, "version": "2.0", "catalog": [copy.deepcopy(o.spec) for o in OPERATIONS.values()],
+        return {"protocol": 1, "version": "2.0.1", "catalog": [copy.deepcopy(o.spec) for o in OPERATIONS.values()],
                 "recovery": recovery.list_snapshots(), "signatures": signatures.list_signatures(),
                 "ocr_engine": PdfDoc.ocr_engine_name(), "printers": self._printers()}
 
@@ -303,10 +305,14 @@ class NativeBackend:
         item = self._document(doc)
         self._page(item, page)
         pdf = item.pdf
+        model = pdf.text_model(page)
+        model["revision"] = item.revision
+        model["page"] = page
         return json_value({"annotations": pdf.annotations(page), "words": pdf.words(page), "widgets": pdf.widgets(page),
                            "outline": pdf.outline(), "layers": pdf.layers(), "attachments": pdf.attachments(),
                            "links": pdf.links(page), "metadata": pdf.metadata, "details": pdf.document_details(),
-                           "images": pdf.page_images(page), "fonts": pdf.all_fonts()})
+                           "images": pdf.page_images(page), "fonts": pdf.all_fonts(),
+                           "text_model": model, "revision": item.revision})
 
     def comments(self, doc):
         item = self._document(doc)
@@ -360,14 +366,57 @@ class NativeBackend:
         return {"doc": doc, "revision": item.revision, "page": page, "path": path,
                 "width": width, "height": height, "zoom": effective_zoom}
 
-    def text_at(self, doc, page, point):
+    def text_at(self, doc, page, point, scope="line"):
         item = self._document(doc)
         self._page(item, page)
-        info = item.pdf.text_at(page, self._geometry(point, 2, "point"))
-        if info and "style_fonts" in info:
-            info["style_fonts"] = [{"bold": b, "italic": i, "font_name": name}
-                                   for (b, i), name in info["style_fonts"].items()]
+        if scope not in ("word", "line", "cell", "paragraph"):
+            raise RpcError("invalid_params", "Text scope must be word, line, cell, or paragraph")
+        info = item.pdf.text_at(page, self._geometry(point, 2, "point"), scope=scope)
+        if info is not None:
+            info["revision"] = item.revision
         return json_value(info)
+
+    @staticmethod
+    def _check_revision(item, expected_revision):
+        if expected_revision is None:
+            return
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise RpcError("invalid_params", "Expected revision must be a nonnegative integer")
+        if expected_revision != item.revision:
+            raise RpcError("stale_revision", "The document changed. Refresh the selection or preview before applying.")
+
+    def preview_text(self, doc, expected_revision, args):
+        item = self._document(doc)
+        if expected_revision is None:
+            raise RpcError("invalid_params", "Text preview requires a document revision")
+        self._check_revision(item, expected_revision)
+        values = self._arguments(OPERATIONS["replace_text"], args, item)
+        with self._checkpoint(item) as source:
+            draft = PdfDoc()
+            try:
+                draft.doc = self._open_checkpoint(item, source.path)
+                draft.path = item.pdf.path
+                draft.password = item.pdf.password
+                draft.replace_text(**values)
+                page = draft.doc[values["pno"]]
+                bounds = fitz.Rect(values.get("write_rect") or values["rect"])
+                clip = (bounds + (-24, -48, 24, 48)) & page.rect
+                if clip.is_empty:
+                    raise RpcError("invalid_params", "The text preview is outside the page")
+                scale = min(2.0, math.sqrt(self.MAX_RENDER_PIXELS / (clip.width * clip.height)))
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False, annots=True)
+                path = os.path.join(self.root, uuid.uuid4().hex + ".png")
+                pix.save(path)
+                self.renders[(doc, item.revision, "text-preview", uuid.uuid4().hex)] = path
+                while len(self.renders) > self.MAX_RENDER_FILES:
+                    _, old = self.renders.popitem(last=False)
+                    Path(old).unlink(missing_ok=True)
+                return {"path": path, "width": pix.width, "height": pix.height,
+                        "rect": list(clip), "revision": item.revision}
+            except ValueError as exc:
+                raise RpcError("text_edit_rejected", str(exc)) from None
+            finally:
+                draft.cleanup()
 
     def search(self, doc, query, match_case=False, whole_word=False):
         item = self._document(doc)
@@ -470,11 +519,6 @@ class NativeBackend:
                 raise RpcError("invalid_params", f"{key} must be positive")
         if "dpi" in result and result["dpi"] > 600:
             raise RpcError("invalid_params", "Export DPI must be at most 600")
-        if "style_fonts" in result and result["style_fonts"] is not None:
-            styles = result["style_fonts"]
-            if not isinstance(styles, list):
-                raise RpcError("invalid_params", "style_fonts must be [{bold,italic,font_name}]")
-            result["style_fonts"] = {(bool(s["bold"]), bool(s["italic"])): s["font_name"] for s in styles}
         if op.spec["id"] == "delete_page" and item.pdf.page_count == 1:
             raise RpcError("invalid_params", "A PDF must retain at least one page")
         if op.spec["id"] == "rotate_page" and result["delta"] % 90:
@@ -561,11 +605,17 @@ class NativeBackend:
         if any(d.pdf.path and os.path.normcase(os.path.realpath(d.pdf.path)) == normalized for d in self.documents.values()):
             raise RpcError("path_in_use", "Choose a different filename from every open PDF")
 
-    def execute(self, operation, args, doc=None):
+    def execute(self, operation, args, doc=None, expected_revision=None):
         op = OPERATIONS.get(operation)
         if op is None:
             raise RpcError("operation_not_found", f"Unknown operation: {operation}")
         item = self._document(doc) if op.spec["needs_document"] else None
+        if item is not None:
+            self._check_revision(item, expected_revision)
+        elif expected_revision is not None:
+            raise RpcError("invalid_params", "This operation has no document revision")
+        if operation == "delete_text" and expected_revision is None:
+            raise RpcError("invalid_params", "Deleting selected text requires its document revision")
         values = self._arguments(op, args, item)
         before = self._snapshot(item) if item and op.spec["mutates"] else None
         try:
@@ -576,12 +626,14 @@ class NativeBackend:
             if (value is False and (op.spec["mutates"] or operation == "extract_page_image")) or (operation in ("add_line", "add_polyline", "add_callout", "add_stamp_text") and value is None):
                 raise RpcError("operation_failed", "The PDF engine could not apply the operation")
             value = json_value(value)
-        except Exception:
+        except Exception as exc:
             if before is not None:
                 try:
                     self._restore(item, before)
                 finally:
                     self._release_checkpoint(before)
+            if operation in ("replace_text", "delete_text") and isinstance(exc, ValueError):
+                raise RpcError("text_edit_rejected", str(exc)) from None
             raise
         if before is not None:
             item.undo.append(before)
@@ -761,33 +813,8 @@ class NativeBackend:
 
 
     def _search_replace(self, item, query, replacement, pages, match_case=False, whole_word=False, regex=False):
-        flags = 0 if match_case else re.IGNORECASE
-        pattern = query if regex else re.escape(query)
-        if whole_word and not regex:
-            pattern = r"(?<!\w)" + pattern + r"(?!\w)"
-        compiled = re.compile(pattern, flags)
-        results = []
-        for pno in pages:
-            pending = []
-            for block in item.pdf.doc[pno].get_text("dict").get("blocks", []):
-                if block.get("type") != 0:
-                    continue
-                for group in _paragraphs(block):
-                    info = item.pdf._group_info(pno, group)
-                    if compiled.search(info["text"]):
-                        text = compiled.sub(lambda _match: replacement, info["text"])
-                        if text != info["text"]:
-                            pending.append((info, text))
-            for info, text in reversed(pending):
-                if not item.pdf.replace_text(pno, info["rect"], text, info["size"], info["font"],
-                                             info["color"], info["bg"], bold=info["bold"],
-                                             italic=info["italic"], baseline=info["baseline"],
-                                             single=info["single"], font_name=info["font_name"],
-                                             line_gap=info["line_gap"], indent=info["indent"], align=info["align"]):
-                    raise RpcError("operation_failed", f"Could not replace text on page {pno + 1}")
-            if pending:
-                results.append((pno, len(pending)))
-        return results
+        return item.pdf.search_replace(query, replacement, pages=pages,
+                                       match_case=match_case, whole_word=whole_word, regex=regex)
 
     def _organize(self, item, pages, action="rotate", delta=90):
         if action == "rotate":
@@ -841,9 +868,8 @@ class NativeBackend:
         meta.update(title=title, author=author, subject=subject, keywords=keywords, creator=creator, producer=producer)
         item.pdf.set_metadata(meta)
 
-    def _run_ocr_if_needed(self, item, page):
-        words = item.pdf.words(page)
-        if len([w for w in words if len(w) >= 5 and str(w[4]).strip()]) >= 3 or not windows_ocr.available():
+    def _run_ocr_if_needed(self, item, page, quality):
+        if not quality["needs_ocr"] or not windows_ocr.available():
             return None, 0.0
         pix = item.pdf.doc[page].get_pixmap(dpi=300, alpha=False)
         image_width = float(pix.width)
@@ -902,11 +928,13 @@ class NativeBackend:
 
     @contextmanager
     def _transfer_input(self, item, page):
-        precomputed, image_width = self._run_ocr_if_needed(item, page)
-        words = item.pdf.words(page)
-        # The core's Tesseract fallback inserts an OCR layer. Analyse an
-        # isolated checkpoint so scan/plan stay genuinely read-only.
-        if precomputed is None and len([w for w in words if len(w) >= 5 and str(w[4]).strip()]) < 3 and item.pdf.ocr_available():
+        current_page = item.pdf.doc[page]
+        quality = transfer.assess_text_quality(item.pdf.words(page), current_page.rect,
+                                               current_page.get_image_info(xrefs=False))
+        precomputed, image_width = self._run_ocr_if_needed(item, page, quality)
+        # Tesseract can insert an OCR layer; analyse an isolated encrypted
+        # checkpoint when extraction may need it, never the live source.
+        if precomputed is None and quality["needs_ocr"] and item.pdf.ocr_available():
             with self._checkpoint(item) as source:
                 analysis = PdfDoc()
                 try:
@@ -922,24 +950,57 @@ class NativeBackend:
         with self._transfer_input(item, page) as (pdf, precomputed, image_width):
             result = transfer.parse_document_data(pdf, page, precomputed_ocr=precomputed, img_w=image_width)
         self.last_scan = result
-        self.scan_source = {"doc": item.id, "page": page}
+        self.scan_source = {"doc": item.id, "page": page, "revision": item.revision}
         return {**asdict(result), "paste_items": result.all_paste_items(), "source": self.scan_source}
 
-    def _plan(self, item, page, source=None):
+    def _transfer_source(self, metadata):
+        if metadata is None:
+            return None
+        if not isinstance(metadata, dict) or not all(k in metadata for k in ("doc", "page", "revision")):
+            raise RpcError("invalid_params", "Transfer source requires doc, page, and revision")
+        source = self._document(metadata["doc"])
+        self._page(source, metadata["page"])
+        if type(metadata["revision"]) is not int or metadata["revision"] < 0:
+            raise RpcError("invalid_params", "Transfer source revision must be a nonnegative integer")
+        if source.revision != metadata["revision"]:
+            raise RpcError("stale_revision", "The transfer source changed. Scan and review it again before applying.")
+        self._check_revision(source, metadata["revision"])
+        return {"doc": source.id, "page": metadata["page"], "revision": source.revision}
+
+    def _plan(self, item, page, source=None, review_revision=0):
+        if type(review_revision) is not int or review_revision < 0:
+            raise RpcError("invalid_params", "Review revision must be a nonnegative integer")
+        metadata = self.scan_source
         if source is not None:
             if not isinstance(source, dict):
                 raise RpcError("invalid_params", "source must contain edited extracted data")
-            self.last_scan = transfer.ExtractedData(**{k: source[k] for k in transfer.ExtractedData.__dataclass_fields__ if k in source})
-        if self.last_scan is None:
+            metadata = source.get("source", metadata)
+            extracted = transfer.ExtractedData(**{k: source[k] for k in transfer.ExtractedData.__dataclass_fields__ if k in source})
+        else:
+            extracted = self.last_scan
+        metadata = self._transfer_source(metadata)
+        if extracted is None:
             raise RpcError("scan_required", "Scan a source page first")
-        with self._transfer_input(item, page) as (pdf, precomputed, image_width):
-            return [asdict(p) for p in transfer.plan_template_fill(self.last_scan, pdf, page,
-                                                                 precomputed_ocr=precomputed, img_w=image_width)]
+        if item.pdf.widgets(page):
+            placements = [asdict(p) for p in transfer.plan_template_fill(extracted, item.pdf, page)]
+        else:
+            with self._transfer_input(item, page) as (pdf, precomputed, image_width):
+                placements = [asdict(p) for p in transfer.plan_template_fill(
+                    extracted, pdf, page, precomputed_ocr=precomputed, img_w=image_width)]
+        return {"placements": placements, "source": metadata,
+                "destination": {"doc": item.id, "page": page, "revision": item.revision},
+                "review_revision": review_revision}
 
-    def _placements(self, item, placements, font="Helvetica", color=(0, 0, 0)):
+    def _placements(self, item, placements, font="Helvetica", color=(0, 0, 0), source=None):
         if not isinstance(placements, list):
             raise RpcError("invalid_params", "placements must be a list")
+        self._transfer_source(source)
         chosen = [transfer.FillPlacement(**p) for p in placements]
+        enabled = [pl for pl in chosen if pl.enabled and pl.text.strip()]
+        if not enabled:
+            raise RpcError("invalid_params", "Choose at least one reviewed placement to apply")
+        if any(pl.kind == "unmatched" for pl in enabled):
+            raise RpcError("invalid_params", "Map unmatched fields explicitly before enabling them")
         written = 0
         for pl in chosen:
             if not pl.enabled or not pl.text.strip():
@@ -1333,8 +1394,8 @@ register("compress_to", NativeBackend._compress, "Document", [OUT], mutates=Fals
 register("digital_sign", NativeBackend._sign, "Sign", [OUT, PAGE, RECT, F("pfx_path", "file", None, True), F("passphrase", "password", ""), F("reason", default="Digitally signed"), F("location", default="")], mutates=False, engine=False, page_alias=False)
 register("verify_signatures", NativeBackend._verify, "Sign", mutates=False, engine=False)
 register("scan_transfer", NativeBackend._scan, "Transfer", [PAGE], mutates=False, engine=False, page_alias=False)
-register("plan_template_fill", NativeBackend._plan, "Transfer", [PAGE, F("source", "json")], mutates=False, engine=False, page_alias=False)
-register("apply_placements", NativeBackend._placements, "Transfer", [F("placements", "json", [], True), FONT, COLOR], engine=False)
+register("plan_template_fill", NativeBackend._plan, "Transfer", [PAGE, F("source", "json"), F("review_revision", "integer", 0)], mutates=False, engine=False, page_alias=False)
+register("apply_placements", NativeBackend._placements, "Transfer", [F("placements", "json", [], True), FONT, COLOR, F("source", "json")], engine=False)
 register("split", NativeBackend._split, "Pages", [F("folder", "directory", None, True), F("every", "integer", 1), F("prefix", default="part")], mutates=False, engine=False)
 register("save_signature", NativeBackend._save_signature, "Sign", [F("image_path", "file"), F("strokes", "json"), F("width", "integer", 600), F("height", "integer", 220), F("name", default="")], document=False, mutates=False, engine=False)
 register("delete_signature", NativeBackend._delete_signature, "Sign", [F("path", "file", None, True)], document=False, mutates=False, engine=False)

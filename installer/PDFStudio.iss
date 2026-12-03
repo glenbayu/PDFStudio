@@ -1,6 +1,6 @@
 ; PDF Studio - Inno Setup 6 Installer Script (per-user, no admin required)
 #define MyAppName "PDF Studio"
-#define MyAppVersion "2.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "PDF Studio"
 #define MyAppExeName "PDFStudio.exe"
 #define MyAppProgId "PDFStudio.Document"

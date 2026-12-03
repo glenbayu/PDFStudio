@@ -2,10 +2,15 @@ use super::*;
 
 impl StudioApp {
     pub(super) fn document_unsaved(&self, id: u64) -> bool {
-        self.docs.iter().any(|d|d.info.id==id&&d.info.dirty)||self.pending.values().any(|p|matches!(p,Pending::Execute{operation,doc:Some(doc),..}if *doc==id&&self.catalog.iter().any(|s|s.id==*operation&&s.mutates)))
+        self.docs.iter().any(|d| d.info.id == id && d.info.dirty)
+            || self.edit_text.as_ref().is_some_and(|e| e.doc == id && (e.applying || e.dirty()))
+            || self.pending.values().any(|p| matches!(p, Pending::TextApply { doc, .. } if *doc == id)
+                || matches!(p,Pending::Execute{operation,doc:Some(doc),..}if *doc==id&&self.catalog.iter().any(|s|s.id==*operation&&s.mutates)))
     }
     pub(super) fn request_reload(&mut self, id: u64) {
-        self.commit_text_editor();
+        if !self.guard_text_editor() {
+            return;
+        }
         if self.document_unsaved(id) {
             self.confirmation = Some(Confirmation::Reload(id));
         } else {
@@ -74,7 +79,11 @@ impl StudioApp {
         }
     }
     pub(super) fn process_image_drops(&mut self) {
-        if self.ready && self.dialog.is_none() && !self.image_drops.is_empty() {
+        if self.ready
+            && self.edit_text.is_none()
+            && self.dialog.is_none()
+            && !self.image_drops.is_empty()
+        {
             let images = std::mem::take(&mut self.image_drops);
             self.launch("create_pdf_from_images");
             if let Some(dialog) = &mut self.dialog {
@@ -83,7 +92,9 @@ impl StudioApp {
         }
     }
     pub(super) fn select_page(&mut self, page: usize, command: bool, shift: bool, jump: bool) {
-        self.commit_text_editor();
+        if !self.guard_text_editor() {
+            return;
+        }
         if let Some(view) = self.current_mut() {
             if view.selection_anchor.is_none() {
                 view.selection_anchor = Some(view.page);
@@ -98,6 +109,7 @@ impl StudioApp {
             view.page = page;
             view.jump = jump;
             view.annotation = None;
+            view.selection = None;
         }
     }
     pub(super) fn workspace_notices(&mut self, ui: &mut egui::Ui) {

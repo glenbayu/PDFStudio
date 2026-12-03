@@ -95,14 +95,18 @@ def test_paragraph_styles(client, tmp):
         doc.save(source)
     ident = client.request("open", path=str(source))["id"]
     info = client.request("text_at", doc=ident, page=0, point=[120, 116])
-    assert info and any(run[2] for run in info["rich_runs"]), info
-    assert any(not run[2] for run in info["rich_runs"]), info
+    assert info and any(run["italic"] for run in info["runs"]), info
+    assert any(not run["italic"] for run in info["runs"]), info
     args = {key: info[key] for key in (
         "rect", "font", "color", "bg", "bold", "italic", "baseline", "single",
-        "font_name", "line_gap", "indent", "align", "style_fonts") if key in info}
+        "font_name", "line_gap", "indent", "align", "target") if key in info}
+    regular = next(run for run in info["runs"] if not run["italic"])
+    italic = next(run for run in info["runs"] if run["italic"])
     args.update(page=0, fontsize=info["size"], new_text="Teks tebal dan miring",
-                rich_runs=[["Teks ", False, False], ["tebal", True, False],
-                           [" dan ", False, False], ["miring", False, True]])
+                runs=[{**regular, "text": "Teks "},
+                      {**regular, "text": "tebal", "bold": True},
+                      {**regular, "text": " dan "},
+                      {**italic, "text": "miring"}])
     client.execute(ident, "replace_text", **args)
     output = tmp / "styled.pdf"
     client.execute(ident, "save_as", out_path=str(output))

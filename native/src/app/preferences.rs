@@ -34,7 +34,7 @@ impl StudioApp {
         let mut open = true;
         let mut open_library = false;
         let mut appearance_changed = false;
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        if commands::consume_exact(ctx, egui::Modifiers::NONE, egui::Key::Escape) {
             self.preferences_open = false;
             return;
         }

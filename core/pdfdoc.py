@@ -25,33 +25,6 @@ def font_code(font: str, bold: bool = False, italic: bool = False) -> str:
     return _FONT_CODES.get(font, _FONT_CODES["Helvetica"])[bool(bold)][bool(italic)]
 
 
-_SYS_TTF_FILES = {
-    "Helvetica": {
-        False: {False: "arial.ttf", True: "ariali.ttf"},
-        True: {False: "arialbd.ttf", True: "arialbi.ttf"},
-    },
-    "Times": {
-        False: {False: "times.ttf", True: "timesi.ttf"},
-        True: {False: "timesbd.ttf", True: "timesbi.ttf"},
-    },
-    "Courier": {
-        False: {False: "cour.ttf", True: "couri.ttf"},
-        True: {False: "courbd.ttf", True: "courbi.ttf"},
-    },
-}
-
-
-def _system_ttf_path(font: str, bold: bool = False, italic: bool = False) -> str | None:
-    if os.name != "nt":
-        return None
-    fdir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-    fname = _SYS_TTF_FILES.get(font, _SYS_TTF_FILES["Helvetica"])[bool(bold)][bool(italic)]
-    cand = os.path.join(fdir, fname)
-    if os.path.isfile(cand):
-        return cand
-    fallback = os.path.join(fdir, "segoeui.ttf")
-    return fallback if os.path.isfile(fallback) else None
-
 ANNOT_STYLES = ["highlight", "underline", "strikeout", "squiggly"]
 
 _TERMINAL_CHARS = (".", "!", "?", ":", ";", "\u3002", "\uff01", "\uff1f")
@@ -716,293 +689,39 @@ class PdfDoc:
         except Exception:
             return False
 
-    def _resolve_style_font(self, page, pno: int, font: str, bold: bool,
-                            italic: bool, font_name: str | None,
-                            needs_unicode: bool):
-        """Return (face, emb_name, fb_face, fb_name) for one (bold, italic) style."""
-        import hashlib
-        fb_name = font_code(font, bold, italic)
-        fb_face = None
-        if needs_unicode:
-            ttf = _system_ttf_path(font, bold, italic)
-            if ttf:
-                try:
-                    fb_face = fitz.Font(fontfile=ttf)
-                    fb_name = "PSS" + hashlib.md5(ttf.encode("utf-8")).hexdigest()[:5].upper()
-                    page.insert_font(fontname=fb_name, fontfile=ttf)
-                except Exception:
-                    fb_face = None
-                    fb_name = font_code(font, bold, italic)
-        emb_name = None
-        face = None
-        buf = self._embedded_font_buffer(pno, font_name) if font_name else None
-        if buf:
-            try:
-                face = fitz.Font(fontbuffer=buf)
-                emb_name = "PSF" + hashlib.md5(buf).hexdigest()[:5].upper()
-                page.insert_font(fontname=emb_name, fontbuffer=buf)
-            except Exception:
-                face = None
-                emb_name = None
-        return face, emb_name, fb_face, fb_name
+    def text_model(self, pno: int) -> dict:
+        """Return revision-local character and word targets, including whitespace."""
+        from core.textedit import text_model
+        return text_model(self.require(), pno)
 
     def replace_text(self, pno: int, rect, new_text: str, fontsize: float,
                      font: str, color, bg, bold: bool = False,
                      italic: bool = False, baseline: float | None = None,
                      single: bool = False, font_name: str | None = None,
                      line_gap: float | None = None, indent: float = 0.0,
-                     align: str = "left",
-                     rich_runs: list[tuple[str, bool, bool]] | None = None,
-                     style_fonts: dict[tuple[bool, bool], str] | None = None,
-                     write_rect=None) -> bool:
-        """Replace the text inside *rect* (redact + retype).
+                     align: str = "left", write_rect=None, target=None,
+                     runs: list[dict] | None = None,
+                     font_override: str | None = None) -> bool:
+        """Atomically replace exact characters; raise ValueError on unsafe edits.
 
-        Inline edits (a *baseline* is given) reuse the font embedded in the PDF
-        for every glyph it contains and fall back per-character for the rest,
-        so the result blends in with the rest of the page.
+        Original font resources and all requested glyphs must be available unless
+        an explicit Helvetica/Times/Courier override is supplied. Failed font,
+        layout, collision, or post-write validation leaves the live PDF untouched.
+        As with other core operations, callers own the undo snapshot.
         """
-        page = self.doc[pno]
-        r = _rect(*rect)
-        wr = _rect(*write_rect) if write_rect is not None else r
-        redact_fill = bg if self._has_image_behind(page, r) else False
-        page.add_redact_annot(r, fill=redact_fill)
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
-                              graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-                              text=fitz.PDF_REDACT_TEXT_REMOVE)
-        text = (new_text or "").replace("\r\n", "\n").replace("\r", "\n")
-        text = "\n".join(line.rstrip() for line in text.split("\n")).strip("\n")
-        if not text.strip():
-            return True
+        from core.textedit import replace_text
+        self.require()
+        return replace_text(
+            self, pno, rect, new_text, fontsize, font, color, bg, bold, italic,
+            baseline, single, font_name, line_gap, indent, align, write_rect,
+            target, runs, font_override)
 
-        needs_uni = any(ord(ch) > 126 for ch in text)
-        base_style = (bool(bold), bool(italic))
-        face, emb_name, fb_face, fb_name = self._resolve_style_font(
-            page, pno, font, bool(bold), bool(italic), font_name, needs_uni)
+    def delete_text(self, pno: int, char_ids: list[int]) -> bool:
+        """Atomically remove only the specified revision-local characters."""
+        from core.textedit import delete_text
+        self.require()
+        return delete_text(self, pno, char_ids)
 
-        if baseline is not None:
-            style_map = {base_style: (face, emb_name, fb_face, fb_name)}
-            cleaned_runs = None
-            if rich_runs:
-                cleaned_runs = []
-                for chunk, rb, ri in rich_runs:
-                    c = (chunk or "").replace("\r\n", "\n").replace("\r", "\n")
-                    if c:
-                        st = (bool(rb), bool(ri))
-                        cleaned_runs.append((c, st[0], st[1]))
-                        if st not in style_map:
-                            sf_name = (style_fonts or {}).get(st)
-                            style_map[st] = self._resolve_style_font(
-                                page, pno, font, st[0], st[1], sf_name, needs_uni)
-            return self._insert_inline_flow(
-                page, wr, text, float(fontsize), baseline,
-                float(line_gap or fontsize * 1.35),
-                color, face, emb_name, fb_name, single,
-                indent=float(indent or 0.0), align=align or "left",
-                fb_face=fb_face, rich_runs=cleaned_runs, style_map=style_map,
-                base_style=base_style)
-
-        # Box based insertion (drag-a-rectangle editor path).
-        if face is not None:
-            try:
-                chars = {ord(ch) for ch in text if ch not in "\n\t"}
-                if chars and all(face.has_glyph(cp) for cp in chars):
-                    return self._insert_paragraph(
-                        page, r, text, float(fontsize), emb_name, color,
-                        None, single,
-                        lambda s, size: face.text_length(s, fontsize=size))
-            except Exception:
-                pass
-        return self._insert_paragraph(
-            page, r, text, float(fontsize), fb_name, color, None, single,
-            lambda s, size: fitz.get_text_length(s, fontname=fb_name, fontsize=size))
-
-    def _insert_inline_flow(self, page, r, text, size, baseline, gap, color,
-                            face, emb_name, fb_name, single,
-                            indent: float = 0.0, align: str = "left",
-                            fb_face=None,
-                            rich_runs: list[tuple[str, bool, bool]] | None = None,
-                            style_map: dict | None = None,
-                            base_style: tuple[bool, bool] = (False, False)) -> bool:
-        """Typeset wrapped text with per-glyph font switching, mixed styles, indent & justify."""
-        if not style_map:
-            style_map = {base_style: (face, emb_name, fb_face, fb_name)}
-        font_faces: dict[str, object] = {}
-        for _st, (f_emb, n_emb, f_fb, n_fb) in style_map.items():
-            if f_emb is not None and n_emb:
-                font_faces[n_emb] = f_emb
-            if f_fb is not None and n_fb:
-                font_faces[n_fb] = f_fb
-
-        glyph_ok: dict[tuple[tuple[bool, bool], str], bool] = {}
-
-        def font_for(ch: str, st: tuple[bool, bool] = base_style) -> str:
-            f_emb, n_emb, _f_fb, n_fb = style_map.get(st, style_map[base_style])
-            if f_emb is None or not n_emb or ch in "\n\t":
-                return n_fb
-            key = (st, ch)
-            ok = glyph_ok.get(key)
-            if ok is None:
-                ok = bool(f_emb.has_glyph(ord(ch)))
-                glyph_ok[key] = ok
-            return n_emb if ok else n_fb
-
-        def width_of(chunk: str, fname: str, sz: float) -> float:
-            fobj = font_faces.get(fname)
-            if fobj is not None:
-                return fobj.text_length(chunk, fontsize=sz)
-            return fitz.get_text_length(chunk, fontname=fname, fontsize=sz)
-
-        def runs(word):
-            """Merge a word into runs of the same font (kerning happens inside)."""
-            out: list[list[str]] = []
-            for ch, fn in word:
-                if out and out[-1][1] == fn:
-                    out[-1][0] += ch
-                else:
-                    out.append([ch, fn])
-            return [(chunk, fn) for chunk, fn in out]
-
-        def word_width(word, sz: float) -> float:
-            return sum(width_of(chunk, fn, sz) for chunk, fn in runs(word))
-
-        # Slightly generous so rounding/kerning never wraps a line that fits.
-        limit = r.width + 0.75
-        ind = max(0.0, min(float(indent), max(0.0, r.width * 0.4)))
-
-        char_stream: list[tuple[str, tuple[bool, bool]]] = []
-        if rich_runs:
-            for chunk, rb, ri in rich_runs:
-                st = (bool(rb), bool(ri))
-                for ch in chunk:
-                    char_stream.append((ch, st))
-            # Strip leading/trailing newlines consistently
-            while char_stream and char_stream[0][0] == "\n":
-                char_stream.pop(0)
-            while char_stream and char_stream[-1][0] == "\n":
-                char_stream.pop()
-        else:
-            char_stream = [(ch, base_style) for ch in text]
-
-        def build(sz: float):
-            lines: list[dict] = [{"words": [], "indented": True, "hard_end": True}]
-            line_w = 0.0
-            word: list[tuple[str, str]] = []
-            space_font = font_for(" ", base_style)
-            space_w = width_of(" ", space_font, sz)
-
-            def cur_limit() -> float:
-                return max(24.0, limit - (ind if lines[-1]["indented"] else 0.0))
-
-            def flush_word() -> None:
-                nonlocal line_w
-                if not word:
-                    return
-                ww = word_width(word, sz)
-                sep = space_w if lines[-1]["words"] else 0.0
-                if lines[-1]["words"] and line_w + sep + ww > cur_limit():
-                    lines[-1]["hard_end"] = False
-                    lines.append({"words": [], "indented": False, "hard_end": True})
-                    line_w = 0.0
-                    sep = 0.0
-                lines[-1]["words"].append(list(word))
-                line_w += sep + ww
-                word.clear()
-
-            for ch, st in char_stream:
-                if ch == "\n":
-                    flush_word()
-                    lines[-1]["hard_end"] = True
-                    lines.append({"words": [], "indented": True, "hard_end": True})
-                    line_w = 0.0
-                elif ch == " ":
-                    flush_word()
-                else:
-                    word.append((ch, font_for(ch, st)))
-            flush_word()
-            return lines
-
-        # A single line that grew a little: shrink to keep it on one line.
-        if single and "\n" not in text and len(build(size)) > 1:
-            s = size
-            while s > size * 0.72:
-                s -= 0.25
-                if len(build(s)) == 1:
-                    size = s
-                    break
-
-        lines = build(size)
-        space_font = font_for(" ")
-        base_space_w = width_of(" ", space_font, size)
-
-        for i, line in enumerate(lines):
-            words = line["words"]
-            if not words:
-                continue
-            line_x0 = r.x0 + (ind if line["indented"] else 0.0)
-            y = baseline + i * gap
-            # Compute word spacing (justify non-final wrapped lines if paragraph was justified)
-            word_widths = [word_width(w, size) for w in words]
-            space_w = base_space_w
-            if align == "justify" and not line["hard_end"] and len(words) >= 2:
-                avail = (r.x1 - line_x0) - sum(word_widths)
-                gaps_n = len(words) - 1
-                if avail > base_space_w * gaps_n:
-                    cand = avail / gaps_n
-                    if cand <= base_space_w * 3.5:
-                        space_w = cand
-            x = line_x0
-            for wi, w in enumerate(words):
-                for chunk, fname in runs(w):
-                    page.insert_text((x, y), chunk, fontname=fname,
-                                     fontsize=size, color=color)
-                    x += width_of(chunk, fname, size)
-                if wi + 1 < len(words):
-                    x += space_w
-        return True
-
-    def _insert_paragraph(self, page, r, text, size, fname, color,
-                          baseline, single, measure) -> bool:
-        """Insert text keeping the original baseline / paragraph box."""
-        if single and baseline is not None and "\n" not in text:
-            if measure(text, size) <= r.width * 1.02:
-                page.insert_text((r.x0, baseline), text, fontname=fname,
-                                 fontsize=size, color=color)
-                return True
-            # A little longer: shrink slightly so it stays on one line.
-            s = size
-            while s > size * 0.72:
-                s -= 0.25
-                if measure(text, s) <= r.width * 1.02:
-                    page.insert_text((r.x0, baseline), text, fontname=fname,
-                                     fontsize=s, color=color)
-                    return True
-            # Much longer: wrap below the original line at full size.
-            tall = fitz.Rect(r.x0 - 0.4, baseline - size * 1.15,
-                             r.x1 + 0.4,
-                             min(page.rect.y1 - 2, baseline + size * 4.5))
-            try:
-                page.insert_textbox(tall, text, fontsize=size, fontname=fname,
-                                    color=color, align=0)
-                return True
-            except Exception:
-                return False
-
-        box = fitz.Rect(r.x0 - 0.4, r.y0 - 0.4, r.x1 + 0.4, r.y1 + 0.8)
-        s = size
-        while s >= 4.5:
-            rc = page.insert_textbox(box, text, fontsize=s, fontname=fname,
-                                     color=color, align=0)
-            if rc >= 0:
-                return True
-            s -= 0.25
-        tall = fitz.Rect(r.x0 - 0.4, r.y0 - 0.4, r.x1 + 0.4,
-                         min(page.rect.y1 - 2, r.y0 + max(r.height * 4, size * 5)))
-        try:
-            page.insert_textbox(tall, text, fontsize=size, fontname=fname,
-                                color=color, align=0)
-            return True
-        except Exception:
-            return False
 
     def embedded_font(self, pno: int, font_name: str | None):
         """Public access to the embedded font bytes (used by the UI preview)."""
@@ -1034,113 +753,12 @@ class PdfDoc:
         self._font_cache[key] = result
         return result
 
-    def text_at(self, pno: int, point, tolerance: float = 9.0):
-        """Return the paragraph under *point* (for in-place text editing)."""
-        page = self.doc[pno]
-        try:
-            data = page.get_text("dict")
-        except Exception:
-            return None
-        x, y = float(point[0]), float(point[1])
-        best = None
-        best_dist = 1e9
-        for group in _page_paragraphs(data):
-            for ln in group:
-                rx0, ry0, rx1, ry1 = ln["rect"]
-                dx = max(rx0 - x, 0.0, x - rx1)
-                dy = max(ry0 - y, 0.0, y - ry1)
-                dist = (dx * dx + dy * dy) ** 0.5
-                if dist < best_dist - 0.01:
-                    best_dist = dist
-                    best = group
-        if best is None or best_dist > tolerance:
-            return None
-        return self._group_info(pno, best)
+    def text_at(self, pno: int, point, scope: str = "line") -> dict | None:
+        """Return an exact word, field-safe line, cell, or paragraph target."""
+        from core.textedit import text_at
+        self.require()
+        return text_at(self, pno, point, scope)
 
-    def _group_info(self, pno: int, group) -> dict:
-        """Describe one paragraph (a group of wrapped lines) for editing."""
-        rects = [ln["rect"] for ln in group]
-        x0 = min(r[0] for r in rects)
-        y0 = min(r[1] for r in rects)
-        x1 = max(r[2] for r in rects)
-        y1 = max(r[3] for r in rects)
-        first = group[0]["spans"][0]
-        size = float(first.get("size") or 10.0)
-
-        parts: list[str] = []
-        rich_runs: list[list] = []
-        style_fonts: dict[tuple[bool, bool], str] = {}
-        for ln in group:
-            t = ln["text"].strip()
-            join_space = bool(parts and not (parts[-1].endswith("-") or t[:1] in ".,;:)]}"))
-            if parts and not join_space:
-                parts[-1] += t
-            else:
-                parts.append(t)
-            if join_space and rich_runs:
-                rich_runs[-1][0] += " "
-            # Extract per-span bold/italic runs for this line
-            ln_raw = "".join(s["text"] for s in ln["spans"])
-            lead = len(ln_raw) - len(ln_raw.lstrip())
-            trail = len(ln_raw) - len(ln_raw.rstrip())
-            end_limit = len(ln_raw) - trail
-            pos = 0
-            for sp in ln["spans"]:
-                stxt = sp.get("text") or ""
-                s_end = pos + len(stxt)
-                lo = max(pos, lead)
-                hi = min(s_end, end_limit)
-                if hi > lo:
-                    chunk = stxt[lo - pos:hi - pos]
-                    sb, si = _span_bold(sp), _span_italic(sp)
-                    sfont = sp.get("font") or ""
-                    if sfont and (sb, si) not in style_fonts:
-                        style_fonts[(sb, si)] = sfont
-                    if rich_runs and rich_runs[-1][1] == sb and rich_runs[-1][2] == si:
-                        rich_runs[-1][0] += chunk
-                    else:
-                        rich_runs.append([chunk, sb, si])
-                pos = s_end
-        text = " ".join(parts)
-        rich_tuples = [(c, b, it) for c, b, it in rich_runs if c]
-
-        font_raw = first.get("font") or "Helvetica"
-        origins = []
-        for ln in group:
-            sp = ln["spans"][0]
-            if sp.get("origin"):
-                origins.append(float(sp["origin"][1]))
-        gaps = [b - a for a, b in zip(origins, origins[1:]) if b - a > 0.5]
-        line_gap = sorted(gaps)[len(gaps) // 2] if gaps else size * 1.35
-
-        indent = max(0.0, float(rects[0][0]) - x0) if len(group) >= 2 else 0.0
-        align = "left"
-        if len(group) >= 2 and (x1 - x0) >= 160.0:
-            body_lines = rects[:-1]
-            right_flush = sum(1 for r in body_lines if abs(r[2] - x1) <= 6.0)
-            if right_flush >= max(1, len(body_lines) - 1):
-                align = "justify"
-
-        return {
-            "rect": (x0, y0, x1, y1),
-            "lines": [ln["rect"] for ln in group],
-            "text": text,
-            "font": font_family(font_raw),
-            "font_name": font_raw,
-            "font_display": display_font_name(font_raw),
-            "size": size,
-            "color": span_color(first),
-            "bold": _span_bold(first),
-            "italic": _span_italic(first),
-            "baseline": float(first.get("origin", (x0, y1))[1]) if first.get("origin") else None,
-            "line_gap": line_gap,
-            "indent": indent,
-            "align": align,
-            "rich_runs": rich_tuples,
-            "style_fonts": style_fonts,
-            "single": len(group) == 1,
-            "bg": self.sample_color(pno, (x0, y0, x1, y1)),
-        }
 
     def redact(self, pno: int, rect) -> None:
         page = self.doc[pno]
@@ -1754,38 +1372,13 @@ class PdfDoc:
         return a.xref
 
     # ---------------------------------------------------------- search/replace
-    def _write_line(self, page, point, text, size, font_name, font,
-                    color, bold=False, italic=False) -> None:
-        """Write one line at a baseline, reusing the embedded font when possible."""
-        buf = self._embedded_font_buffer(0, font_name) if font_name else None
-        fname = None
-        face = None
-        if buf:
-            try:
-                face = fitz.Font(fontbuffer=buf)
-                import hashlib
-                fname = "PSR" + hashlib.md5(buf).hexdigest()[:5].upper()
-                page.insert_font(fontname=fname, fontbuffer=buf)
-            except Exception:
-                face, fname = None, None
-        if face is not None:
-            try:
-                if all(face.has_glyph(ord(c)) for c in text if c not in "\n\t"):
-                    page.insert_text(tuple(point), text, fontsize=float(size),
-                                     fontname=fname, color=tuple(color))
-                    return
-            except Exception:
-                pass
-        page.insert_text(tuple(point), text, fontsize=float(size),
-                         fontname=font_code(font or "Helvetica", bold, italic),
-                         color=tuple(color))
 
     def search_replace(self, query: str, replacement: str, pages=None, *,
                        match_case: bool = False, whole_word: bool = False,
                        regex: bool = False) -> list[tuple[int, int]]:
-        """Replace matches inside each paragraph, keeping the original font.
+        """Replace matches atomically, preserving original font runs.
 
-        Returns ``[(page, replaced_paragraphs), ...]``.
+        Returns ``[(page, replacement_occurrences), ...]``.
         """
         import re
         if not query:
@@ -1803,49 +1396,60 @@ class PdfDoc:
             pat = re.compile(body, flags)
 
         targets = list(pages if pages is not None else range(self.page_count))
-        out: list[tuple[int, int]] = []
-        for pno in targets:
-            if not (0 <= pno < self.page_count):
-                continue
-            page = self.doc[pno]
-            try:
-                data = page.get_text("dict")
-            except Exception:
-                continue
-            todo = []
-            for block in data.get("blocks", []):
-                if block.get("type") != 0:
+        draft = PdfDoc()
+        try:
+            draft.doc = fitz.open(stream=self.require().tobytes(
+                garbage=0, deflate=False, encryption=fitz.PDF_ENCRYPT_KEEP,
+                no_new_id=True), filetype="pdf")
+            draft.password = self.password
+            if draft.doc.needs_pass and not draft.doc.authenticate(self.password or ""):
+                raise ValueError("Cannot authenticate isolated search-replace checkpoint.")
+            out: list[tuple[int, int]] = []
+            for pno in targets:
+                if not (0 <= pno < draft.page_count):
                     continue
-                for group in _paragraphs(block):
-                    if not group or not group[0].get("spans"):
+                # Use the same exact character targets as the interactive editor.
+                model = draft.text_model(pno)
+                todo, seen = [], set()
+                for word in model["words"]:
+                    rect = fitz.Rect(word["rect"])
+                    point = ((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
+                    info = draft.text_at(pno, point, scope="paragraph")
+                    if info is None:
                         continue
-                    try:
-                        info = self._group_info(pno, group)
-                    except Exception:
+                    key = tuple(info["target"]["char_ids"])
+                    if key in seen:
                         continue
-                    if not pat.search(info["text"]):
+                    seen.add(key)
+                    if pat.search(info["text"]):
+                        todo.append((point, info["rect"][1]))
+                count = 0
+                for point, _y in sorted(todo, key=lambda item: item[1], reverse=True):
+                    # A successful rewrite changes revision-local IDs/fingerprint.
+                    info = draft.text_at(pno, point, scope="paragraph")
+                    if info is None:
                         continue
-                    new_text = pat.sub(lambda _m: replacement, info["text"])
+                    new_text, occurrences = pat.subn(lambda _m: replacement, info["text"])
                     if new_text == info["text"]:
                         continue
-                    todo.append((info, new_text))
-            # bottom-up so a rewritten paragraph never sits on top of a pending one
-            count = 0
-            for info, new_text in reversed(todo):
-                try:
-                    ok = self.replace_text(
+                    draft.replace_text(
                         pno, info["rect"], new_text, info["size"], info["font"],
                         info["color"], info["bg"], bold=info["bold"],
                         italic=info["italic"], baseline=info["baseline"],
                         single=info["single"], font_name=info["font_name"],
-                        line_gap=info["line_gap"])
-                except Exception:
-                    ok = False
-                if ok:
-                    count += 1
-            if count:
-                out.append((pno, count))
-        return out
+                        line_gap=info["line_gap"], target=info["target"],
+                        write_rect=info["write_rect"])
+                    count += occurrences
+                if count:
+                    out.append((pno, count))
+            if out:
+                source = self.doc
+                self.doc, draft.doc = draft.doc, None
+                self._font_cache.clear()
+                source.close()
+            return out
+        finally:
+            draft.cleanup()
 
     # ------------------------------------------------------------- watermark
     def watermark(self, text: str, *, pages=None, size: float = 46,

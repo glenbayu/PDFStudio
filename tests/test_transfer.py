@@ -10,7 +10,10 @@ import pymupdf as fitz
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.pdfdoc import PdfDoc
-from core.transfer import apply_placements, parse_document_data, plan_template_fill
+from core.transfer import (
+    ExtractedData, FillPlacement, apply_placements, assess_text_quality,
+    extract_page_words, match_header_key, parse_document_data, plan_template_fill,
+)
 
 
 def _build_kk_like_pdf(path: str, *, include_extra_cols: bool, empty_data: bool) -> dict[str, tuple[float, float]]:
@@ -124,7 +127,144 @@ def _build_kk_like_pdf(path: str, *, include_extra_cols: bool, empty_data: bool)
     return col_ranges
 
 
+def test_mixed_raster_native_coverage_requires_ocr():
+    words = [(20, 20, 80, 32, "DOCUMENT"), (90, 20, 140, 32, "HEADER"),
+             (150, 20, 180, 32, "ONLY"), (190, 20, 220, 32, "TEXT")]
+    quality = assess_text_quality(words, (0, 0, 600, 800), [{"bbox": (0, 0, 600, 800)}])
+    assert quality["needs_ocr"]
+    assert quality["native_word_count"] == 4
+    assert quality["low_coverage_image_count"] == 1
+    assert quality["warnings"]
+    assert quality["image_area_ratio"] == 1.0
+    # Sparse text on an otherwise vector-only page is not proof of missing raster fields.
+    assert not assess_text_quality(words, (0, 0, 600, 800), [])["needs_ocr"]
+    overlap = assess_text_quality(words, (0, 0, 600, 800),
+                                  [(0, 0, 300, 800), (150, 0, 450, 800)])
+    assert overlap["image_area_ratio"] == 0.75
+
+
+def test_mixed_extraction_merges_ocr_without_native_duplicates():
+    with tempfile.TemporaryDirectory(prefix="transfer_mixed_") as directory:
+        path = os.path.join(directory, "mixed.pdf")
+        raster = fitz.open()
+        background = raster.new_page(width=600, height=800)
+        background.insert_text((40, 220), "Raster field: SAMPLE", fontsize=12)
+        png = background.get_pixmap().tobytes("png")
+        document = fitz.open()
+        page = document.new_page(width=600, height=800)
+        page.insert_image(page.rect, stream=png)
+        page.insert_text((20, 35), "DOCUMENT HEADER ONLY TEXT", fontsize=11)
+        document.save(path)
+        document.close()
+        raster.close()
+        pdf = PdfDoc()
+        pdf.open(path)
+        try:
+            before = pdf.doc.tobytes(no_new_id=True)
+            native = pdf.words(0)
+            ocr_words = [{"t": "D0CUMENT" if index == 0 else word[4],
+                          "x": word[0], "y": word[1], "w": word[2] - word[0], "h": word[3] - word[1]}
+                         for index, word in enumerate(native)]
+            ocr_words.extend([
+                {"t": "Raster", "x": 40, "y": 205, "w": 38, "h": 16},
+                {"t": "field:", "x": 82, "y": 205, "w": 30, "h": 16},
+                {"t": "SAMPLE", "x": 117, "y": 205, "w": 50, "h": 16},
+            ])
+            ocr = {"ok": True, "width": 600, "height": 800, "lines": [{"words": ocr_words}]}
+            words, used_ocr = extract_page_words(pdf, 0, precomputed_ocr=ocr)
+            assert used_ocr
+            assert len(words) == len(native) + 3
+            assert [word[4] for word in words].count("DOCUMENT") == 1
+            assert "D0CUMENT" not in [word[4] for word in words]
+            extracted = parse_document_data(pdf, 0, precomputed_ocr=ocr)
+            assert any("SAMPLE" in line for line in extracted.raw_lines)
+            assert extracted.diagnostics["needs_ocr"]
+            assert extracted.diagnostics["used_ocr"]
+            assert extracted.diagnostics["extracted_word_count"] == len(native) + 3
+            assert pdf.doc.tobytes(no_new_id=True) == before, "Read-only extraction changed the source"
+        finally:
+            pdf.close()
+
+
+def test_matching_keeps_empty_ambiguous_and_unknown_fields_unfilled():
+    with tempfile.TemporaryDirectory(prefix="transfer_fields_") as directory:
+        path = os.path.join(directory, "fields.pdf")
+        document = fitz.open()
+        page = document.new_page()
+        for index, label in enumerate(["Nama Lengkap", "NIK", "Tanggal Perkawinan", "Nama lengkap sekali"]):
+            widget = fitz.Widget()
+            widget.field_name = label
+            widget.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+            widget.rect = fitz.Rect(100, 40 + index * 40, 350, 65 + index * 40)
+            page.add_widget(widget)
+        document.save(path)
+        document.close()
+        pdf = PdfDoc()
+        pdf.open(path)
+        try:
+            source = ExtractedData(key_values=[("Nama Lengkap", "SAMPLE PERSON"), ("NIK", "")])
+            before = pdf.doc.tobytes(no_new_id=True)
+            placements = plan_template_fill(source, pdf, 0)
+            assert pdf.doc.tobytes(no_new_id=True) == before, "Planning wrote to the destination"
+            by_label = {placement.target_header: placement for placement in placements}
+            assert by_label["Nama Lengkap"].enabled
+            assert not by_label["NIK"].enabled and by_label["NIK"].text == ""
+            assert not by_label["Tanggal Perkawinan"].enabled
+            assert by_label["Tanggal Perkawinan"].text == ""
+            assert not by_label["Nama lengkap sekali"].enabled, "A fuzzy suggestion must require review"
+            assert match_header_key("Nama Lengkap", ["Nama Lengkap", "nama lengkap"]) is None
+            assert match_header_key("Tanggal Perkawinan", ["Status Perkawinan"]) is None
+            assert apply_placements(pdf, placements) == 1
+            fields = {widget["name"]: widget.get("value") or "" for widget in pdf.widgets(0)}
+            assert fields["Nama Lengkap"] == "SAMPLE PERSON"
+            assert fields["NIK"] == fields["Tanggal Perkawinan"] == fields["Nama lengkap sekali"] == ""
+            protected = FillPlacement("unmatched", "Manual", "Unknown", "Unknown", 0,
+                                      (20, 300, 200, 330), "DO NOT GUESS", enabled=True)
+            assert apply_placements(pdf, [protected]) == 0
+            assert "DO NOT GUESS" not in pdf.doc[0].get_text()
+        finally:
+            pdf.close()
+
+
+def test_blank_template_labels_match_exact_aliases_not_vocabulary_duplicates():
+    with tempfile.TemporaryDirectory(prefix="transfer_labels_") as directory:
+        path = os.path.join(directory, "labels.pdf")
+        document = fitz.open()
+        page = document.new_page(width=600, height=400)
+        for point, label in [
+            ((20, 60), "Nama Kepala Keluarga"), ((320, 60), "Desa/Kelurahan"),
+            ((20, 90), "Alamat"), ((320, 90), "Kecamatan"),
+        ]:
+            page.insert_text(point, label, fontsize=10)
+        document.save(path)
+        document.close()
+        pdf = PdfDoc()
+        pdf.open(path)
+        try:
+            source = ExtractedData(key_values=[
+                ("Nama Kepala Keluarga", "SAMPLE PERSON"),
+                ("Alamat", "REVIEWED ROAD"),
+                ("Kelurahan", "SAMPLE REGION"),
+            ])
+            placements = plan_template_fill(source, pdf, 0)
+            enabled = {placement.target_header: placement for placement in placements if placement.enabled}
+            assert enabled["Nama Kepala Keluarga"].text == "SAMPLE PERSON"
+            assert enabled["Alamat"].text == "REVIEWED ROAD"
+            assert enabled["Desa/Kelurahan"].text == "SAMPLE REGION"
+            assert enabled["Desa/Kelurahan"].source_header == "Kelurahan"
+            missing = [placement for placement in placements if placement.target_header == "Kecamatan"]
+            assert missing and all(not placement.enabled and not placement.text for placement in missing)
+            # Real ambiguity between distinct source fields is still rejected.
+            assert match_header_key("Alamat", ["Alamat", "ALAMAT"]) is None
+        finally:
+            pdf.close()
+
+
 def main():
+    test_mixed_raster_native_coverage_requires_ocr()
+    test_mixed_extraction_merges_ocr_without_native_duplicates()
+    test_matching_keeps_empty_ambiguous_and_unknown_fields_unfilled()
+    test_blank_template_labels_match_exact_aliases_not_vocabulary_duplicates()
     tmp = tempfile.mkdtemp(prefix="pdfxfer_")
     src_path = os.path.join(tmp, "source_15col.pdf")
     dst_path = os.path.join(tmp, "template_17col.pdf")

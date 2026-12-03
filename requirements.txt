@@ -2,6 +2,7 @@
 PySide6==6.12.0
 pymupdf==1.28.2
 pyhanko==0.38.1
+fonttools==4.69.1
 
 # build-only
 pyinstaller==6.22.3

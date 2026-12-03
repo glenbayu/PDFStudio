@@ -1,51 +1,74 @@
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 
-/// Keep styles on unchanged text and inherit the edited range's style for inserted text.
-/// Runs are rebuilt only on Apply, not while painting or typing.
+const STYLE_KEYS: [&str; 6] = ["font_name", "font_xref", "size", "color", "bold", "italic"];
+
+pub(super) fn same_style(a: &Value, b: &Value) -> bool {
+    STYLE_KEYS.iter().all(|key| a[*key] == b[*key])
+}
+
+pub(super) fn append_run(output: &mut Vec<Value>, style: &Value, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = output.last_mut().filter(|run| same_style(run, style)) {
+        if let Some(Value::String(existing)) = last.get_mut("text") {
+            existing.push_str(text);
+        }
+    } else {
+        let mut run = json!({"text":text});
+        for key in STYLE_KEYS {
+            run[key] = style[key].clone();
+        }
+        output.push(run);
+    }
+}
+
+/// Preserve every PDF font attribute; inserted text inherits the edited run.
 pub(super) fn restyle_text(old: &str, new: &str, runs: &Value) -> Value {
     if old == new {
         return runs.clone();
     }
-    let old_len = old.chars().count();
-    let mut styles = Vec::with_capacity(old_len);
-    if let Some(runs) = runs.as_array() {
-        for run in runs {
-            let style = (
-                run[1].as_bool().unwrap_or(false),
-                run[2].as_bool().unwrap_or(false),
-            );
-            styles.extend(run[0].as_str().unwrap_or("").chars().map(|_| style));
+    let empty = json!({"font_name":"","font_xref":0,"size":12.0,"color":[0,0,0],"bold":false,"italic":false});
+    let source = runs.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut run_index = 0;
+    let mut run_end = source
+        .first()
+        .and_then(|r| r["text"].as_str())
+        .unwrap_or("")
+        .chars()
+        .count();
+    let mut source_style = |index: usize| {
+        while index >= run_end && run_index + 1 < source.len() {
+            run_index += 1;
+            run_end += source[run_index]["text"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .count();
         }
-    }
-    let fallback = styles.first().copied().unwrap_or((false, false));
-    styles.resize(old_len, fallback);
-    let mut output: Vec<(String, bool, bool)> = Vec::new();
+        source.get(run_index).unwrap_or(&empty)
+    };
+    let mut output = Vec::new();
     let mut old_index = 0;
     let mut replacement_style = None;
     let diff = TextDiff::from_chars(old, new);
     for change in diff.iter_all_changes() {
         if change.tag() == ChangeTag::Delete {
-            replacement_style = replacement_style.or_else(|| styles.get(old_index).copied());
+            replacement_style = replacement_style.or_else(|| Some(source_style(old_index)));
             old_index += change.value().chars().count();
             continue;
         }
         for ch in change.value().chars() {
             let style = if change.tag() == ChangeTag::Equal {
                 replacement_style = None;
-                let style = styles.get(old_index).copied().unwrap_or(fallback);
+                let style = source_style(old_index);
                 old_index += 1;
                 style
             } else {
-                replacement_style
-                    .or_else(|| styles.get(old_index).or_else(|| styles.last()).copied())
-                    .unwrap_or(fallback)
+                replacement_style.unwrap_or_else(|| source_style(old_index))
             };
-            if let Some(last) = output.last_mut().filter(|run| (run.1, run.2) == style) {
-                last.0.push(ch);
-            } else {
-                output.push((ch.to_string(), style.0, style.1));
-            }
+            append_run(&mut output, style, ch.encode_utf8(&mut [0; 4]));
         }
     }
     json!(output)
@@ -54,65 +77,33 @@ pub(super) fn restyle_text(old: &str, new: &str, runs: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn unchanged_mixed_styles_round_trip() {
-        let runs = json!([
-            ["Hello ", false, false],
-            ["bold", true, false],
-            [" and italic", false, true]
-        ]);
-        assert_eq!(
-            restyle_text("Hello bold and italic", "Hello bold and italic", &runs),
-            runs
-        );
+
+    pub(super) fn run(text: &str, font: &str, size: f64, color: [f64; 3]) -> Value {
+        json!({"text":text,"font_name":font,"font_xref":if font=="Embedded" {17} else {18},
+            "size":size,"color":color,"bold":false,"italic":false})
     }
+
     #[test]
-    fn separate_edits_preserve_intervening_inline_styles() {
-        assert_eq!(
-            restyle_text(
-                "A B C",
-                "x A B C y",
-                &json!([
-                    ["A ", true, false],
-                    ["B", false, true],
-                    [" C", false, false]
-                ])
-            ),
-            json!([
-                ["x A ", true, false],
-                ["B", false, true],
-                [" C y", false, false]
-            ])
-        );
+    fn equal_bold_and_italic_do_not_merge_distinct_pdf_fonts() {
+        let first = run("ID: ", "Embedded", 9.0, [0.0, 0.0, 0.0]);
+        let mut number = run("123", "Numeric", 11.0, [0.2, 0.3, 0.4]);
+        let runs = json!([first, number]);
+        let output = restyle_text("ID: 123", "ID: 12345", &runs);
+        number["text"] = json!("12345");
+        assert_eq!(output, json!([first, number]));
+        assert_eq!(restyle_text("ID: 123", "ID: 123", &runs), runs);
     }
+
     #[test]
-    fn inserted_text_inherits_style_without_flattening_suffix() {
-        assert_eq!(
-            restyle_text(
-                "Red blue",
-                "Red bright blue",
-                &json!([["Red ", true, false], ["blue", false, true]])
-            ),
-            json!([["Red ", true, false], ["bright blue", false, true]])
-        );
-    }
-    #[test]
-    fn unicode_replacement_and_empty_text_are_safe() {
-        assert_eq!(
-            restyle_text(
-                "é猫!",
-                "é犬!",
-                &json!([["é", true, false], ["猫!", false, true]])
-            ),
-            json!([["é", true, false], ["犬!", false, true]])
-        );
-        assert_eq!(
-            restyle_text("text", "", &json!([["text", true, true]])),
-            json!([])
-        );
-        assert_eq!(
-            restyle_text("", "new", &Value::Null),
-            json!([["new", false, false]])
-        );
+    fn newline_unicode_and_multiple_insertions_keep_run_attributes() {
+        let first = run("Aé ", "Embedded", 9.0, [0.1, 0.2, 0.3]);
+        let second = run("猫Z", "Numeric", 11.0, [0.0, 0.0, 0.0]);
+        let runs = json!([first, second]);
+        let output = restyle_text("Aé 猫Z", "xAé \n犬Z!", &runs);
+        assert_eq!(output[0]["text"], "xAé ");
+        assert_eq!(output[1]["text"], "\n犬Z!");
+        assert!(same_style(&output[0], &first));
+        assert!(same_style(&output[1], &second));
+        assert_eq!(restyle_text("Aé 猫Z", "", &runs), json!([]));
     }
 }

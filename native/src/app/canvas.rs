@@ -158,12 +158,7 @@ impl StudioApp {
                             "image-plus",
                             "File",
                         ),
-                        (
-                            "scan_transfer",
-                            "Scan and transfer",
-                            "scan-text",
-                            "Transfer",
-                        ),
+                        ("ui.transfer", "Scan and transfer", "scan-text", "Transfer"),
                         ("export_docx", "Export PDF", "file-down", "Export"),
                         ("digital_sign", "Sign documents", "signature", "Sign"),
                     ] {
@@ -251,6 +246,7 @@ impl StudioApp {
                 if view.page != page {
                     view.page = page;
                     view.annotation = None;
+                    view.selection = None;
                 }
             }
         }
@@ -261,6 +257,10 @@ impl StudioApp {
             ]
         };
         self.page_overlays(ui, page, rect, zoom);
+        if self.edit_text.is_some() {
+            self.paragraph_overlay(ui, page, rect, zoom);
+            return;
+        }
         if self.tool == Tool::Hand {
             return;
         }
@@ -298,12 +298,22 @@ impl StudioApp {
                             if let Some(d) = self.current_mut() {
                                 d.annotation_original = Some(r);
                                 d.annotation = Some(annotation);
+                                d.selection = None;
                             }
                         }
                     } else if let Some(d) = self.current_mut() {
                         d.annotation = None;
                         d.annotation_original = None;
                     }
+                }
+                if self.tool == Tool::Select
+                    && self.current().is_some_and(|d| d.annotation.is_none())
+                {
+                    let additive = commands::exact_modifiers(
+                        ui.input(|i| i.modifiers),
+                        egui::Modifiers::COMMAND,
+                    );
+                    self.select_word_at(page, point, additive, true);
                 }
                 self.gesture = Some(Gesture {
                     doc,
@@ -330,6 +340,20 @@ impl StudioApp {
                     }
                 }
                 self.update_annotation_drag();
+                if self.tool == Tool::Select
+                    && self.current().is_some_and(|d| d.annotation.is_none())
+                {
+                    if let Some(view) = self.current_mut().filter(|d| d.inspect_page == Some(page))
+                    {
+                        if let Some(end) =
+                            selection::word_at(&view.inspect["text_model"], point, true)
+                        {
+                            if let Some(selected) = &mut view.selection {
+                                selected.extend(&view.inspect["text_model"], end);
+                            }
+                        }
+                    }
+                }
             }
         }
         if response.drag_stopped() {
@@ -342,13 +366,16 @@ impl StudioApp {
         if response.clicked() {
             if let Some(point) = response.interact_pointer_pos().map(to_pdf) {
                 if let Some(view) = self.current_mut() {
+                    if view.page != page {
+                        view.selection = None;
+                    }
                     view.page = page;
                 }
                 match &self.tool {
                     Tool::EditText => self.request(
                         "text_at",
-                        json!({"doc":doc,"page":page,"point":point}),
-                        Pending::TextAt(doc, page),
+                        json!({"doc":doc,"page":page,"point":point,"scope":"line"}),
+                        Pending::TextAt(doc, page, revision),
                     ),
                     Tool::Paste => self.paste_at(doc, page, point, width, height),
                     Tool::Placement(index) => {
@@ -381,9 +408,16 @@ impl StudioApp {
                         );
                     }
                     Tool::Select => {
-                        if let Some(annotation) = self.hit_annotation(page, point) {
+                        let additive = commands::exact_modifiers(
+                            ui.input(|i| i.modifiers),
+                            egui::Modifiers::COMMAND,
+                        );
+                        if additive {
+                            self.select_word_at(page, point, true, false);
+                        } else if let Some(annotation) = self.hit_annotation(page, point) {
                             if let Some(view) = self.current_mut() {
                                 view.annotation = Some(annotation);
+                                view.selection = None;
                             }
                             self.inspector = Some("Comments".into());
                         } else if !self.follow_link(page, point) {
@@ -394,9 +428,8 @@ impl StudioApp {
                                 .cloned();
                             if widget.is_some() {
                                 self.inspector = Some("Forms".into());
-                            } else if let Some(view) = self.current_mut() {
-                                view.annotation = None;
-                                view.selection = None;
+                            } else {
+                                self.select_word_at(page, point, false, false);
                             }
                         }
                     }
@@ -408,19 +441,32 @@ impl StudioApp {
             if let Some(point) = response.interact_pointer_pos().map(to_pdf) {
                 self.request(
                     "text_at",
-                    json!({"doc":doc,"page":page,"point":point}),
-                    Pending::TextAt(doc, page),
+                    json!({"doc":doc,"page":page,"point":point,"scope":"line"}),
+                    Pending::TextAt(doc, page, revision),
                 );
             }
         }
+        let context_point = response.interact_pointer_pos().map(to_pdf);
         response.context_menu(|ui| {
             if ui.button("Copy selected text").clicked() {
                 self.copy_selection(ui.ctx());
                 ui.close();
             }
-            if ui.button("Edit paragraph").clicked() {
-                self.tool = Tool::EditText;
+            if ui.button("Delete selected text").clicked() {
+                self.delete_selection();
                 ui.close();
+            }
+            for scope in ["word", "line", "cell", "paragraph"] {
+                if ui.button(format!("Edit {scope}…")).clicked() {
+                    if let Some(point) = context_point {
+                        self.request(
+                            "text_at",
+                            json!({"doc":doc,"page":page,"point":point,"scope":scope}),
+                            Pending::TextAt(doc, page, revision),
+                        );
+                    }
+                    ui.close();
+                }
             }
             if let Some(annotation) = self.current().and_then(|d| d.annotation.clone()) {
                 if ui.button("Annotation properties…").clicked() {
@@ -465,12 +511,29 @@ impl StudioApp {
                 }
             }
             if view.page == page {
-                if let Some(r) = view.selection {
-                    ui.painter().rect_filled(
-                        screen_rect(rect, zoom, r),
-                        0,
-                        theme::BLUE.linear_multiply(0.2),
-                    );
+                if let Some(selected) = view
+                    .selection
+                    .as_ref()
+                    .filter(|s| s.valid(page, view.info.revision))
+                {
+                    for word in view.inspect["text_model"]["words"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|w| {
+                            w["id"]
+                                .as_u64()
+                                .is_some_and(|id| selected.ids.contains(&id))
+                        })
+                    {
+                        if let Some(r) = value_rect(&word["rect"]) {
+                            ui.painter().rect_filled(
+                                screen_rect(rect, zoom, r),
+                                0,
+                                theme::BLUE.linear_multiply(0.2),
+                            );
+                        }
+                    }
                 }
                 if let Some(annotation) = &view.annotation {
                     if let Some(r) = value_rect(&annotation["rect"]) {
@@ -504,7 +567,9 @@ impl StudioApp {
                             Stroke::new(2.0, theme::BLUE),
                         );
                     }
-                } else {
+                } else if self.tool != Tool::Select
+                    || self.current().is_some_and(|d| d.annotation.is_some())
+                {
                     ui.painter().rect_stroke(
                         Rect::from_two_pos(to_screen(g.start), to_screen(g.end)),
                         0,
@@ -592,9 +657,8 @@ impl StudioApp {
                         Some(g.doc),
                         false,
                     );
-                } else if let Some(view) = self.current_mut() {
-                    view.selection = Some(rect);
-                    self.status = "Text selected. Press Ctrl+C to copy.".into();
+                } else {
+                    self.status = "Words selected. Ctrl-click adds/removes words · Ctrl+C copies · Delete removes selected text.".into();
                 }
             }
             Tool::Paste => self.paste_at(g.doc, g.page, g.start, width, height),
@@ -702,54 +766,89 @@ impl StudioApp {
         }
         false
     }
+    fn select_word_at(&mut self, page: usize, point: [f64; 2], additive: bool, drag: bool) {
+        let Some(view) = self.current_mut() else {
+            return;
+        };
+        if view.page != page {
+            view.page = page;
+            view.selection = None;
+        }
+        if view.inspect_page != Some(page) {
+            self.status = "Loading this page's text model; select after it is ready.".into();
+            return;
+        }
+        let Some(word) = selection::word_at(&view.inspect["text_model"], point, false) else {
+            if !additive {
+                view.selection = None;
+            }
+            view.annotation = None;
+            return;
+        };
+        view.annotation = None;
+        view.annotation_original = None;
+        if view
+            .selection
+            .as_ref()
+            .is_none_or(|s| !s.valid(page, view.info.revision))
+        {
+            view.selection = Some(selection::WordSelection::new(
+                page,
+                view.info.revision,
+                word,
+            ));
+            if drag {
+                view.selection.as_mut().unwrap().begin_drag(word, false);
+            }
+        } else if let Some(selected) = &mut view.selection {
+            if drag {
+                selected.begin_drag(word, additive);
+            } else {
+                selected.click(word, additive);
+            }
+        }
+        self.status = "Words selected. Ctrl-click adds/removes words · Ctrl+C copies · Delete removes selected text.".into();
+    }
     pub(super) fn copy_selection(&mut self, ctx: &egui::Context) {
-        let Some(view) = self.current() else {
+        let Some(view) = self.current().filter(|d| d.inspect_page == Some(d.page)) else {
             return;
         };
-        let Some(rect) = view.selection else {
+        let Some(selection) = view
+            .selection
+            .as_ref()
+            .filter(|s| s.valid(view.page, view.info.revision))
+        else {
             return;
         };
-        let mut words: Vec<(u64, u64, u64, String)> = Vec::new();
-        if let Some(items) = view.inspect["words"].as_array() {
-            for word in items {
-                if word.is_array() {
-                    let center = [
-                        (word[0].as_f64().unwrap_or(0.0) + word[2].as_f64().unwrap_or(0.0)) / 2.0,
-                        (word[1].as_f64().unwrap_or(0.0) + word[3].as_f64().unwrap_or(0.0)) / 2.0,
-                    ];
-                    if center[0] >= rect[0]
-                        && center[0] <= rect[2]
-                        && center[1] >= rect[1]
-                        && center[1] <= rect[3]
-                    {
-                        words.push((
-                            word[5].as_u64().unwrap_or(0),
-                            word[6].as_u64().unwrap_or(0),
-                            word[7].as_u64().unwrap_or(0),
-                            word[4].as_str().unwrap_or("").into(),
-                        ));
-                    }
-                }
-            }
-        }
-        words.sort_by_key(|w| (w.0, w.1, w.2));
-        let mut text = String::new();
-        let mut previous = None;
-        for (block, line, _, word) in words {
-            if !text.is_empty() {
-                text.push(if previous == Some((block, line)) {
-                    ' '
-                } else {
-                    '\n'
-                });
-            }
-            text.push_str(&word);
-            previous = Some((block, line));
-        }
+        let text = selection.text(&view.inspect["text_model"]);
         if !text.is_empty() {
             ctx.copy_text(text);
-            self.status = "Selected text copied".into();
+            self.status = "Selected text copied in reading order".into();
         }
+    }
+    pub(super) fn delete_selection(&mut self) {
+        let Some(view) = self.current().filter(|d| d.inspect_page == Some(d.page)) else {
+            return;
+        };
+        let Some(selected) = view
+            .selection
+            .as_ref()
+            .filter(|s| s.valid(view.page, view.info.revision))
+        else {
+            return;
+        };
+        let ids = selected.char_ids(&view.inspect["text_model"]);
+        if ids.is_empty() {
+            return;
+        }
+        let (doc, revision, page) = (view.info.id, view.info.revision, view.page);
+        if self.pending.values().any(|p| matches!(p,Pending::Execute { operation,doc:Some(id),.. } if *id==doc && operation=="delete_text")) { return; }
+        self.execute_at_revision(
+            "delete_text",
+            json!({"page":page,"char_ids":ids}),
+            doc,
+            revision,
+        );
     }
     fn paragraph_overlay(&mut self, ui: &mut egui::Ui, page: usize, sheet: Rect, zoom: f32) {
         let Some(mut editor) = self.edit_text.take() else {
@@ -759,14 +858,20 @@ impl StudioApp {
             self.edit_text = Some(editor);
             return;
         }
-        let Some(rect) = value_rect(&editor.info["rect"]) else {
-            return;
-        };
+        let rect = value_rect(&editor.info["rect"]).unwrap_or_else(|| {
+            editor.error =
+                Some("Text geometry is unavailable. Draft retained; cancel to reselect.".into());
+            [0.0, 0.0, 360.0 / zoom as f64, 100.0 / zoom as f64]
+        });
         match editor.show(ui, screen_rect(sheet, zoom, rect)) {
             editor::EditOutcome::Keep => self.edit_text = Some(editor),
             editor::EditOutcome::Commit => {
                 self.edit_text = Some(editor);
                 self.commit_text_editor();
+            }
+            editor::EditOutcome::Preview => {
+                self.edit_text = Some(editor);
+                self.preview_text_editor();
             }
             editor::EditOutcome::Cancel => {}
         }

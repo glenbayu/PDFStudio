@@ -344,7 +344,7 @@ fn run() -> Result<(), String> {
         return result;
     }
     if args.iter().any(|arg| arg == "--version") {
-        println!("PDF Studio 2.0.0 (Rust + Python)");
+        println!("PDF Studio 2.0.1 (Rust + Python)");
         return Ok(());
     }
     let smoke =

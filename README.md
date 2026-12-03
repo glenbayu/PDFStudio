@@ -16,7 +16,7 @@ Frontend desktop dibangun dengan **Rust + egui/eframe**. Mesin dokumen tetap **P
 > Klik dua kali **`PDFStudio-Setup-1.2.exe`** untuk menjalankan wizard instalasi Windows (tanpa perlu hak Admin, mendukung shortcut Desktop/Start Menu dan integrasi *Open with* / *Default Apps* untuk file `.pdf`).
 > Jika Windows SmartScreen menampilkan peringatan karena `.exe` belum ditandatangani sertifikat komersial, klik **More info → Run anyway**.
 
-Source saat ini memakai frontend native hybrid **2.0**. Tautan download di atas tetap menunjuk rilis stabil **1.2** sampai paket baru diterbitkan.
+Source saat ini memakai frontend native hybrid **2.0.1**. Tautan download di atas tetap menunjuk rilis stabil **1.2** sampai paket baru diterbitkan.
 
 ## Fitur
 
@@ -26,8 +26,8 @@ Source saat ini memakai frontend native hybrid **2.0**. Tautan download di atas 
 | Melihat | Gulir kontinu, satu halaman, **dua halaman berdampingan (Two-Page)**, filter baca **Normal / Mode Malam / Sepia**, hyperlink internal & eksternal dengan konfirmasi keamanan, zoom (`Ctrl+scroll`), fit width, thumbnail halaman, tema gelap/terang |
 | Anotasi | Sorot, garis bawah, coret, squiggly, catatan tempel, tinta bebas, kotak, elips, garis, panah, callout, stempel teks, gambar |
 | Kelola anotasi | Pilih dengan klik, pindahkan dengan drag, ubah ukuran lewat 8 handle, ubah warna/isi/opasitas, hapus (`Delete`), panel Komentar |
-| Edit teks | Edit paragraf multi-baris langsung di atas kertas (mendukung indentasi baris pertama, rata kanan-kiri *justify*, gaya campuran **tebal**/*miring* + `Ctrl+B`/`Ctrl+I`, `Enter` simpan, `Shift+Enter` baris baru, `Esc` batal). Font asli & fallback TTF Windows dipakai ulang tanpa shadow latar |
-| Cari & ganti | Panel daftar hasil pencarian dengan cuplikan konteks per halaman, toggle **Case-sensitive (`Aa`)** & **Whole-word (`Kata`)**, ganti massal per paragraf (regex/case/whole-word) |
+| Edit teks | Edit kata/baris/sel/paragraf dengan gaya campuran **tebal**/*miring*, `Ctrl+B`/`Ctrl+I`, `Enter` baris baru, `Ctrl+Enter` terapkan, `Esc` batal. Font dipertahankan per bagian; pengganti hanya lewat pilihan eksplisit. Preview PDF tidak mengubah dokumen |
+| Cari & ganti | Hasil pencarian dengan konteks per halaman, **Case-sensitive (`Aa`)**, **Whole-word (`Kata`)**, dan regex. Replace All mempertahankan font per bagian; jika satu target gagal, seluruh perubahan dibatalkan |
 | Tanda tangan | Pustaka tanda tangan tersimpan persisten (`%LOCALAPPDATA%\PDFStudio\signatures`), gambar di layar / impor PNG |
 | TTD digital | Tanda tangan PAdES multi-penanda tangan dengan sertifikat `.pfx`/`.p12` (bisa buat self-signed), **banner & dialog Verifikasi Tanda Tangan** (cek integritas & deteksi tamper) |
 | Formulir | Isi field AcroForm (teks, checkbox, radio, dropdown) & **Pembuat Field Formulir** baru di halaman |
@@ -38,7 +38,7 @@ Source saat ini memakai frontend native hybrid **2.0**. Tautan download di atas 
 | Ekspor & Berkas | Simpan / Simpan Sebagai (atomic lintas drive/NAS), kompres, **Ekspor ke Word (`.docx`)**, **Ekspor ke Teks (`.txt`)**, ekspor PNG, properti dokumen, cetak (rentang halaman & batas 300 DPI) |
 | Keamanan | Proteksi password AES-256 + izin cetak/salin/ubah, hapus password, OCR in-memory tanpa skrip `%TEMP%`, stdio privat untuk backend dan token acak untuk single-instance IPC, konfirmasi tautan eksternal |
 | Pemulihan | Autosave snapshot berkala + dialog pulihkan otomatis kalau aplikasi mati mendadak |
-| Scan | OCR halaman hasil scan (bawaan Windows 10/11 atau Tesseract) menambah layer teks agar bisa dicari, disalin, dan diedit |
+| Scan | OCR halaman hasil scan (bawaan Windows 10/11 atau Tesseract) menambah layer teks agar bisa dicari, diseleksi, dan disalin; bukan mengubah piksel teks pada gambar |
 | Lain | Undo/redo (20 langkah), drag & drop banyak PDF / gambar, redaksi permanen, flatten anotasi, hapus latar stabilo / shadow abu-abu |
 
 ## Cara pakai (versi terinstal)
@@ -57,13 +57,12 @@ Jalankan langsung `dist\PDFStudio\PDFStudio.exe` — tidak perlu instalasi.
 ## Edit teks langsung di halaman
 
 1. Klik **Edit a PDF** di All tools atau pilih tab **Edit**.
-2. **Klik teks yang mau diubah** — kotak edit langsung muncul menimpa paragraf itu,
-   tanpa dialog popup dan tanpa perlu menyeleksi teks dulu.
-3. Ketik penggantinya. **Enter** = simpan, **Shift+Enter** = baris baru, **Esc** = batal.
-4. Klik di luar kotak juga otomatis menyimpan.
+2. **Klik teks yang mau diubah** untuk membuka editor baris/field. Klik kanan pada halaman untuk memilih **Edit word**, **Edit line**, **Edit cell**, atau **Edit paragraph**.
+3. **Enter** membuat baris baru, **Ctrl+Enter** menerapkan perubahan, dan **Esc** membatalkan draft.
+4. Nama/status font asli dapat dilihat pada **PDF font / run details**. **Preview PDF** memperlihatkan hasil dengan font PDF sebenarnya tanpa mengubah dokumen.
+5. Selesaikan draft dengan **Apply text** atau **Cancel** sebelum pindah tab, menjalankan alat lain, atau menutup dokumen.
 
-Paragraf multi-baris ikut ditata ulang. Kalau teks baru lebih panjang, baris akan
-turun dan bisa menutupi konten di bawahnya — koreksi pendek lebih aman.
+Font, ukuran, warna, dan gaya dipertahankan per bagian teks. Bila font/glyph asli tidak dapat dipakai, pilih font pengganti secara eksplisit; aplikasi tidak menggantinya diam-diam. Edit yang meluber, bertabrakan dengan teks tetangga, atau melewati batas tabel ditolak tanpa mengubah dokumen.
 
 ## Shortcut
 
@@ -81,8 +80,9 @@ turun dan bisa menutupi konten di bawahnya — koreksi pendek lebih aman.
 | PgUp / PgDn, Left / Right, Home / End | Navigasi halaman |
 | V / H | Seleksi / geser halaman |
 | Ctrl+C | Salin teks terpilih |
-| Delete | Hapus anotasi terpilih |
+| Delete | Hapus kata terpilih, atau anotasi terpilih |
 | F1 | Daftar shortcut aktif |
+| Enter / Ctrl+Enter | Baris baru / terapkan draft editor |
 | Esc | Batalkan gesture / tutup editor teks |
 
 ## Tips UI native
@@ -90,10 +90,12 @@ turun dan bisa menutupi konten di bawahnya — koreksi pendek lebih aman.
 - **All tools** menampilkan tugas utama seperti Export a PDF, Fill & Sign, Organize pages, dan Scan & OCR. **View more**, kolom pencarian, serta `Ctrl+K` membuka seluruh alat.
 - **Quick tools** dapat dipindahkan. Tambah atau urutkan alat favorit lewat **Preferences → Quick tools**; tema, skala, panel, autosave, dan tampilan dokumen juga diatur di Preferences.
 - **Pindah/ubah anotasi**: pakai alat seleksi (`V`), klik anotasi, lalu drag badan atau salah satu dari delapan handle. Panel Comments menyediakan daftar komentar lintas halaman.
+- **Seleksi kata**: pakai `V`, drag dari kata awal ke kata akhir, atau `Ctrl+klik` untuk menambah/mengurangi kata terpisah. `Ctrl+C` menyalin sesuai urutan baca; `Delete` menghapus hanya kata yang dipilih dan dapat dibatalkan lewat satu Undo.
+- **Scan & paste data** membuka panel Transfer: scan halaman sumber, periksa/koreksi data dan peringatan OCR, pilih halaman tujuan, lalu susun preview manual atau cocokkan template. Tidak ada data ditulis sebelum **Apply**; field kosong/tidak cocok tidak diisi dengan tebakan. Perubahan sumber/tujuan membatalkan preview yang sudah kedaluwarsa.
 - **Combine files** dapat dipakai tanpa membuka dokumen dahulu. Pilih PDF sumber, atur urutan pada daftar path, lalu pilih berkas keluaran; sumber tidak diubah.
 - **Watermark**, nomor halaman, dan header/footer ditulis sebagai teks asli yang ikut tersimpan. Header/footer mendukung `{page}`, `{total}`, `{title}`, `{date}`.
 - **Autosave** menyimpan snapshot semua tab yang berubah. Interval diatur lewat Preferences; pemulihan ditawarkan saat aplikasi dibuka kembali.
-- **OCR scan**: pilih **Scan & OCR**, jalankan OCR, lalu pilih **Edit a PDF** untuk mengedit teksnya. OCR memakai Tesseract bila tersedia, atau OCR bawaan Windows 10/11.
+- **OCR scan**: pilih **Scan & OCR** untuk menambahkan layer pencarian/salin atau gunakan **Scan & paste data** untuk ekstraksi ke dokumen lain. OCR memakai Tesseract bila tersedia, atau OCR bawaan Windows 10/11. Layer OCR tidak mengubah tulisan pada gambar; gunakan **Redact** untuk menghapus konten gambar.
 - **Stabilo yang menempel di halaman**: jika blok kuning tetap ada setelah anotasi dihapus, cari **Remove Highlight Bands** lewat `Ctrl+K`; alat ini membersihkan latar stabilo yang sudah menjadi isi halaman.
 
 
@@ -105,9 +107,9 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 Hasil:
-- `dist\PDFStudio-Setup-2.0.exe` (Setup Wizard Windows native via Inno Setup 6)
+- `dist\PDFStudio-Setup-2.0.1.exe` (Setup Wizard Windows native via Inno Setup 6)
 - `dist\PDFStudio\PDFStudio.exe` (frontend Rust + backend Python yang sudah dibundel)
-- `dist\PDFStudio-Setup-2.0.zip` (paket zip; tidak membutuhkan Python/Rust pada PC pengguna)
+- `dist\PDFStudio-Setup-2.0.1.zip` (paket zip; tidak membutuhkan Python/Rust pada PC pengguna)
 
 Menjalankan source untuk pengembangan:
 
@@ -146,18 +148,13 @@ installer/            skrip install/uninstall Windows
 .\.venv\Scripts\python.exe tests\test_security.py
 .\.venv\Scripts\python.exe tests\test_transfer.py
 .\.venv\Scripts\python.exe tests\test_native_backend.py
+.\.venv\Scripts\python.exe tests\test_text_editing.py
 ```
 
 ## Batasan yang perlu diketahui
 
-- **Edit teks** menghapus teks lama di area paragraf lalu menulis ulang. Font yang
-  tertanam di PDF dipakai ulang (per-karakter fallback bila subset font tidak lengkap),
-  jadi hasilnya biasanya menyatu dengan halaman. Teks yang jauh lebih panjang akan
-  mengalir ke bawah dan bisa menimpa konten di bawahnya; ini bukan typesetting ulang
-  seluruh dokumen.
-- PDF hasil scan (gambar) tidak punya teks untuk diedit. Pakai **Dokumen → OCR
-  Halaman Scan…** (butuh Tesseract + data bahasa terpasang) untuk menambah layer
-  teks, setelah itu teks bisa dicari/disalin/diedit.
+- **Edit teks** bukan typesetting ulang seluruh dokumen. Target dibuat dari karakter terpilih, bukan penghapusan kotak paragraf secara umum. Teks dengan arah/rotasi yang tidak didukung atau geometri ambigu ditolak; font yang tidak tersedia membutuhkan pilihan pengganti eksplisit. Preview PDF dan Apply memakai validasi font, batas, dan konten tetangga yang sama.
+- PDF hasil scan (gambar) tidak punya metadata font visual asli. **Scan & OCR** menambah layer teks yang bisa dicari/diseleksi; hasil pengenalan tetap perlu diperiksa. Font layer OCR bukan font visual gambar. Edit/Delete layer tak terlihat ditolak agar tidak memberi kesan piksel gambar sudah berubah; gunakan **Redact** untuk menghapus konten gambar.
 - Tanda tangan visual = gambar yang ditempel (bukan kriptografis). Untuk validasi
   kriptografis pakai **TTD Digital** dengan sertifikat.
 - Sertifikat self-signed hanya untuk uji coba; tanda tangan tersertifikasi legal butuh
